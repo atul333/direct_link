@@ -1,8 +1,8 @@
 # 📡 Channel Link Provider Bot
 
-A high-performance, security-focused Telegram bot that allows channel administrators to sell access to private Telegram channels with **Anti-Leak Join Protection** and automated **Razorpay Payments**.
+A high-performance, security-focused Telegram bot that allows channel administrators to sell access to private Telegram channels with **Anti-Leak Join Protection** and automated **Telegram Stars (`XTR`) Payments** collected in a dedicated Stars Wallet Bot (`@Stars_wallet1_bot`).
 
-The bot enables admins to publish broadcast announcements directly into public/main channels (showing the channel's native branding) with an inline **"💳 Buy Access"** deep-link button. The private channel link is **never exposed publicly**; users are redirected to the bot, complete payment, and receive a cryptographically locked, non-transferable access link with join-request verification and content protection.
+The bot enables admins to publish broadcast announcements directly into public/main channels (showing the channel's native branding) with an inline **"⭐ Unlock Instant Access"** deep-link button. The private channel link is **never exposed publicly**; users are redirected to the bot, complete 1-tap Telegram Stars checkout, and receive a cryptographically locked, non-transferable access link with join-request verification and content protection.
 
 ---
 
@@ -14,7 +14,7 @@ The bot enables admins to publish broadcast announcements directly into public/m
 | 🛡️ **Anti-Leak Join Protection** | Links use `creates_join_request=True`. The bot auto-approves paying users and **declines all unauthorized users** if a link is shared publicly |
 | 🔒 **Telegram Content Protection** | Messages are sent with `protect_content=True` to block forwarding, copying text, and taking screenshots |
 | 🔗 **Deep-Link Redirection** | Channel posts contain deep-links (`t.me/Bot?start=buy_{post_id}`) that seamlessly open the bot with the exact offer pre-loaded |
-| 💳 **Automated Razorpay Payments** | Secure INR payments with automatic order creation and instant verification by Payment ID |
+| ⭐ **Automated Telegram Stars Payments** | Native 1-tap Telegram Stars (`XTR`) checkout with all Stars stored directly in your dedicated Stars Wallet Bot (`@Stars_wallet1_bot`) |
 | 🗄️ **Multi-Channel Management** | Add unlimited channels with individual pricing, descriptions, and custom chat IDs |
 | 📊 **Admin Dashboard (`/stats`)** | Real-time stats on users, sales, revenue per channel, and transaction counts |
 | 🔍 **Chat ID Discovery (`/getid`)** | Forward any post to the bot to quickly discover channel chat IDs |
@@ -31,13 +31,13 @@ When access to a private channel is sold, standard static links can easily be le
        │  (Contains Image + Description + Price)
        │  (Private channel link is NEVER exposed here)
        ▼
-User taps [💳 Buy Access — ₹499]
+User taps [⭐ Unlock Instant Access — 15 Stars]
        │
        ▼
 Redirected to Bot (/start buy_{post_id})
        │
        ▼
-User Pays via Razorpay → Verifies Payment ID
+User Pays via Telegram Stars → Stars credited to @Stars_wallet1_bot
        │
        ▼
 Bot generates Join-Request Link (creates_join_request=True)
@@ -64,7 +64,7 @@ Bot intercepts ChatJoinRequest update:
 Channel link provider/
 ├── bot.py           ← Main bot entry point (handlers, deep-linking, join firewall)
 ├── database.py      ← SQLite layer (users, channels, payments, posts, settings)
-├── payments.py      ← Razorpay integration (order creation & verification)
+├── payments.py      ← Telegram Stars (XTR) Wallet Bot client (@Stars_wallet1_bot)
 ├── broadcast.py     ← Rate-limit-safe broadcaster for bot users
 ├── requirements.txt
 ├── .env.example     ← Environment variables template
@@ -104,10 +104,10 @@ cp .env.example .env
 
 Edit `.env`:
 ```env
-BOT_TOKEN=your_bot_token_from_botfather
+BOT_TOKEN=your_main_bot_token_from_botfather
 ADMIN_IDS=your_numeric_telegram_user_id
-RAZORPAY_KEY_ID=your_razorpay_key_id
-RAZORPAY_KEY_SECRET=your_razorpay_key_secret
+STARS_WALLET_BOT_TOKEN=your_stars_wallet_bot_token_from_botfather
+STARS_WALLET_BOT_USERNAME=Stars_wallet1_bot
 DATABASE_PATH=bot_data.db
 BROADCAST_DELAY=0.05
 MAIN_CHANNEL_ID=@your_main_channel_username
@@ -143,7 +143,7 @@ To enable automated channel posting and the join request firewall:
 | `/start` | Start bot, view welcome message or process deep-link offer (`/start buy_{id}`) |
 | `/menu` | Browse all active available channels and pricing |
 | `/mypurchases` | View purchased channels and retrieve protected access buttons |
-| `/verify` | Manually verify a Razorpay payment |
+| `/verify` | Manually verify a Telegram Stars payment by Charge/Order ID |
 
 ### Admin Commands
 | Command | Description |
@@ -158,9 +158,11 @@ To enable automated channel posting and the join request firewall:
 | `/getid` | Get numeric Chat ID of current chat or forwarded channel message |
 | `/grantaccess <user_id> <ch_id>` | Grant free lifetime access to a user |
 | `/broadcast` | Broadcast a message to all registered bot users |
-| `/stats` | View revenue, total users, active channels, and sales breakdown |
+| `/stats` | View Stars revenue, wallet balance, total users, active channels, and sales breakdown |
+| `/wallet` | View dedicated Stars Wallet Bot balance & recent incoming Star transactions |
 | `/users` | List the 20 most recent users |
-| `/payments <channel_id>` | View all confirmed transactions for a specific channel |
+| `/payments <channel_id>` | View all confirmed Star transactions for a specific channel |
+| `/check <ref_or_charge_id>` | Inspect any Star Order Ref or Charge ID live against the wallet ledger |
 | `/ban <user_id>` | Ban a user from the bot |
 | `/unban <user_id>` | Unban a user |
 
@@ -170,7 +172,7 @@ To enable automated channel posting and the join request firewall:
 
 ### Step 1: Add a Channel
 1. Run `/addchannel` in private chat with your bot.
-2. Enter Name, Invite Link, Price in ₹ (INR), and Description.
+2. Enter Name, Invite Link, and Price in ⭐ Telegram Stars (whole integer).
 3. Enter the **Channel Chat ID** (e.g. `-1001234567890`). *(Use `/getid` or forward a message to find it).*
 4. Join-Request Anti-Leak Protection is now active for this channel!
 
@@ -190,46 +192,27 @@ Run:
 7. Review the **Live Preview**.
 8. Tap **"🚀 Publish to Main Channel"**.
 
-The post appears in your public channel natively, complete with the image, formatted text, price, and an inline **"💳 Buy Access — ₹XXX"** button!
+The post appears in your public channel natively, complete with the image, formatted text, Star price, and an inline **"⭐ Unlock Instant Access — XX Stars 🔓"** button!
 
 ---
 
-## 💳 Automated Payment & Unlock Flow
+## ⭐ Automated Telegram Stars Payment & Wallet Flow
 
-1. Subscriber sees the announcement in your main channel and taps **"💳 Buy Access — ₹499"**.
-2. Telegram opens the bot with the exact offer pre-loaded.
-3. The bot generates a Razorpay checkout order.
-4. User clicks **"💳 Pay Now via Razorpay"** and completes payment (UPI, Cards, Netbanking).
-5. **Auto-Approval**:
-   - **Razorpay Webhook** triggers instantly upon payment.
-   - **Background Poller** acts as a fail-safe (checks pending orders every 10 seconds).
-   - User also has a **"🔄 Check Payment Status"** button for instant on-demand refresh.
-   - **No manual payment ID entry is ever required!**
-6. **Buyer Access Delivery**: The bot sends a protected message (`protect_content=True`) containing the **Join Link**. Forwarding, text selection, and saving are disabled.
-7. **Instant Admin Alert**: Every admin configured in `ADMIN_IDS` instantly receives a Telegram notification containing:
+1. Subscriber sees the announcement in your main channel and taps **"⭐ Unlock Instant Access — 15 Stars 🔓"**.
+2. Telegram opens the main bot with the exact offer pre-loaded.
+3. The bot generates a Telegram Stars (`XTR`) invoice link via the dedicated **Stars Wallet Bot** (`@Stars_wallet1_bot`).
+4. User taps **"⭐ Pay 15 Stars Now"** and confirms 1-tap checkout inside Telegram.
+5. **Instant Auto-Approval & Stars Storage**:
+   - **100% of collected Stars** are deposited directly into **`@Stars_wallet1_bot`'s** Telegram Stars wallet.
+   - The built-in wallet listener instantly answers `pre_checkout_query` and receives `successful_payment`.
+   - A **10-second backup reconciler** (`getStarTransactions`) ensures zero missed deliveries even across restarts.
+   - User also has a **"🔄 I've Paid — Check Status"** button for instant on-demand refresh.
+6. **Buyer Access Delivery**: The main bot immediately deletes the checkout card and sends a protected message (`protect_content=True`) containing the **Join Link**.
+7. **Instant Admin Alert**: Every admin in `ADMIN_IDS` receives a sale alert containing:
    - User ID, Username, and Full Name
-   - Channel Name & Channel ID
-   - Price & Amount Paid (₹)
-   - Razorpay Order ID & Payment ID
-   - Payment Method & Timestamp
-8. If any unauthorized user attempts to use a shared link, the bot automatically rejects them.
-
----
-
-## 🌐 Razorpay Webhook Setup (Optional for Instant <1s Approval)
-
-The bot includes an internal HTTP webhook server running on `WEBHOOK_PORT` (default `8000`).
-
-1. If deploying on a VPS or using ngrok/Cloudflare tunnel:
-   - Webhook URL: `https://your-domain.com/webhook/razorpay`
-2. In **Razorpay Dashboard** → **Settings** → **Webhooks** → **Add New Webhook**:
-   - URL: `https://your-domain.com/webhook/razorpay`
-   - Secret: Set your secret (and place it in `RAZORPAY_WEBHOOK_SECRET` in `.env`)
-   - Active Events:
-     - `payment.captured`
-     - `order.paid`
-3. Save.
-*(Note: Even without configuring a public webhook, the built-in background auto-poller will automatically approve payments within 10 seconds of completion!)*
+   - Channel Name & Channel ID (`#ID`)
+   - Stars Paid, Star Charge ID, Order Ref ID, and Stars Wallet (`@Stars_wallet1_bot`)
+8. Use `/wallet` or `/stats` anytime to view the live Stars balance in `@Stars_wallet1_bot`.
 
 ---
 
@@ -237,6 +220,6 @@ The bot includes an internal HTTP webhook server running on `WEBHOOK_PORT` (defa
 
 - **Python 3.12+**
 - **python-telegram-bot v21.6** (Async architecture, `ChatJoinRequestHandler`, `protect_content`)
-- **Razorpay Python SDK**
+- **httpx** (Async Telegram Stars Bot API wallet client)
 - **SQLite** with Write-Ahead Logging (WAL mode)
 - **python-dotenv**

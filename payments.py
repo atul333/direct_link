@@ -1,329 +1,458 @@
 """
-payments.py — Razorpay integration helpers
+payments.py — Telegram Stars (XTR) payment wallet client for Channel Link Provider Bot.
+
+All payments are collected natively via Telegram Stars (currency="XTR") using a
+dedicated Telegram Wallet Bot (e.g. @Stars_wallet1_bot) so 100% of collected Stars
+are stored directly in the wallet bot's Telegram Stars balance.
+
+Uses httpx.AsyncClient directly against the Telegram Bot HTTP API so every Stars
+endpoint (createInvoiceLink, answerPreCheckoutQuery, getStarTransactions,
+getMyStarBalance, refundStarPayment, getUpdates) works consistently across all
+python-telegram-bot versions.
 """
 
-import hashlib
-import hmac
-import io
-import logging
-import urllib.parse
+from __future__ import annotations
 
-import cv2
+import logging
+import secrets
+import time
+from typing import Any, Optional
+
 import httpx
-import numpy as np
-from PIL import Image
-import qrcode
-import razorpay
-from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger(__name__)
 
-# ── Persistent HTTP clients (reuse TCP+TLS connections for fast Razorpay calls) ──
-_RZP_CLIENT: razorpay.Client | None = None
-_RZP_AUTH: tuple[str, str] | None = None
-
-_HTTP_CLIENT = httpx.Client(
-    follow_redirects=True,
-    timeout=httpx.Timeout(12.0, connect=5.0),
-    limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
-)
+TELEGRAM_API_BASE = "https://api.telegram.org"
+STARS_CURRENCY = "XTR"
+STARS_PAYLOAD_PREFIX = "stars:"
 
 
-def get_razorpay_client(key_id: str, key_secret: str) -> razorpay.Client:
-    """Return a persistent Razorpay client with pooled keep-alive connections."""
-    global _RZP_CLIENT, _RZP_AUTH
-    if _RZP_CLIENT is None or _RZP_AUTH != (key_id, key_secret):
-        client = razorpay.Client(auth=(key_id, key_secret))
-        try:
-            adapter = HTTPAdapter(pool_connections=30, pool_maxsize=30)
-            client.session.mount("https://", adapter)
-            client.session.mount("http://", adapter)
-        except Exception:
-            pass
-        _RZP_CLIENT = client
-        _RZP_AUTH = (key_id, key_secret)
-    return _RZP_CLIENT
+class StarsAPIError(RuntimeError):
+    """Raised when the Telegram Bot API returns an error for a Stars request."""
 
-
-def create_order(client: razorpay.Client, amount_inr: float,
-                 receipt: str, notes: dict | None = None) -> dict:
-    """
-    Create a Razorpay order.
-    amount_inr is in Rupees; Razorpay uses paise (×100).
-    """
-    amount_paise = int(round(amount_inr * 100))
-    data = {
-        "amount": amount_paise,
-        "currency": "INR",
-        "receipt": receipt,
-        "notes": notes or {},
-    }
-    order = client.order.create(data=data)
-    logger.info("Razorpay order created: %s", order["id"])
-    return order
-
-
-def create_upi_qr(client: razorpay.Client, amount_inr: float,
-                  name: str, notes: dict | None = None) -> dict:
-    """
-    Create a single-use dynamic UPI QR code for exact amount.
-    """
-    amount_paise = int(round(amount_inr * 100))
-    data = {
-        "type": "upi_qr",
-        "name": (name or "Channel Access")[:40],
-        "usage": "single_use",
-        "fixed_amount": True,
-        "payment_amount": amount_paise,
-        "description": "Channel Access",
-        "notes": notes or {},
-    }
-    qr = client.qrcode.create(data=data)
-    logger.info("Razorpay UPI QR created: %s, amount=₹%.2f, notes=%s", qr["id"], amount_inr, notes)
-    return qr
-
-
-def fetch_qr_payments(client: razorpay.Client, qr_id: str) -> list:
-    """Fetch payments made to a dynamic QR code."""
-    res = client.qrcode.fetch_all_payments(qr_id)
-    return res.get("items", []) if isinstance(res, dict) else res
-
-
-def download_and_crop_razorpay_qr(image_url: str, qr_id: str | None = None) -> bytes:
-    """
-    Download the Razorpay QR image and return a clean, perfectly-cropped QR code.
-
-    Strategy (in order of preference):
-    1. Decode UPI payload with cv2 -> regenerate a fresh clean QR (best quality).
-    2. Upscale 2x and retry decode (helps with low-res posters).
-    3. Use cv2.detect() bounding box (no full decode needed) to crop precisely.
-    4. NumPy transition-frequency scan to find the dense QR grid region.
-    5. Hardcoded crop targeting upper-centre of Razorpay poster (last resort).
-    """
-    raw_bytes = None
-    # Fast path: bypass rzp.io shortlink redirect by requesting the direct QR endpoint first
-    if qr_id:
-        direct_url = f"https://api.razorpay.com/v1/l/qrcode/{qr_id}"
-        try:
-            resp = _HTTP_CLIENT.get(direct_url)
-            if resp.status_code == 200 and len(resp.content) > 500:
-                raw_bytes = resp.content
-        except Exception:
-            pass
-
-    if raw_bytes is None:
-        if isinstance(image_url, str) and (image_url.startswith("http://") or image_url.startswith("https://")):
-            resp = _HTTP_CLIENT.get(image_url)
-            resp.raise_for_status()
-            raw_bytes = resp.content
-        elif isinstance(image_url, bytes):
-            raw_bytes = image_url
-        else:
-            with open(image_url, "rb") as f:
-                raw_bytes = f.read()
-
-    # ----- Strategy 1 & 2: cv2 decode -> regenerate clean QR ------------------
-    pts = None
-    try:
-        np_arr = np.frombuffer(raw_bytes, np.uint8)
-        cv_img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        if cv_img is not None:
-            detector = cv2.QRCodeDetector()
-
-            # Strategy 1: decode at original size
-            val, pts, _ = detector.detectAndDecode(cv_img)
-            if val and ("upi://" in val or "pa=" in val):
-                logger.info("Strategy 1: Decoded UPI payload from QR poster: %s...", val[:40])
-                return generate_clean_qr_image(val)
-
-            # Strategy 2: upscale 2x and retry (helps low-res posters)
-            if not val:
-                big = cv2.resize(cv_img, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-                val2, pts2, _ = detector.detectAndDecode(big)
-                if val2 and ("upi://" in val2 or "pa=" in val2):
-                    logger.info("Strategy 2: Decoded UPI payload from 2x upscaled poster: %s...", val2[:40])
-                    return generate_clean_qr_image(val2)
-                # Downscale pts2 back to original coordinates
-                if pts2 is not None and len(pts2) > 0:
-                    pts = pts2 / 2.0
-
-            # Strategy 3: use detect() bounding points (no full decode needed)
-            if pts is None or len(pts) == 0:
-                _, pts = detector.detect(cv_img)
-
-    except Exception as exc:
-        logger.warning("cv2 QR decode/detect failed: %s", exc)
-        pts = None
-
-    # ----- Strategy 3: crop via cv2 bounding box ------------------------------
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-    w, h = img.size
-    crop_box = None
-
-    try:
-        if pts is not None and len(pts) > 0:
-            p = pts[0]
-            x0 = int(min(pt[0] for pt in p))
-            y0 = int(min(pt[1] for pt in p))
-            x1 = int(max(pt[0] for pt in p))
-            y1 = int(max(pt[1] for pt in p))
-            if (x1 - x0) > 40 and (y1 - y0) > 40:
-                crop_box = (x0, y0, x1, y1)
-                logger.info("Strategy 3: Located QR bbox via OpenCV pts: %s", crop_box)
-    except Exception as exc:
-        logger.warning("Strategy 3 bbox extraction failed: %s", exc)
-
-    # ----- Strategy 4: NumPy transition-frequency scan -----------------------
-    if not crop_box:
-        try:
-            gray = np.array(img.convert("L"))
-            binary = (gray < 128).astype(np.int8)
-            center_bin = binary[:, int(w * 0.1):int(w * 0.9)]
-            h_trans = np.sum(np.abs(np.diff(center_bin, axis=1)), axis=1)
-            qr_rows = np.where(h_trans >= 10)[0]
-            if len(qr_rows) > 20:
-                gaps = np.where(np.diff(qr_rows) > 5)[0]
-                segs = np.split(qr_rows, gaps + 1)
-                longest_row = max(segs, key=len)
-                y0_n, y1_n = int(longest_row[0]), int(longest_row[-1])
-                qr_band = binary[y0_n:y1_n, :]
-                v_trans = np.sum(np.abs(np.diff(qr_band, axis=0)), axis=0)
-                qr_cols = np.where(v_trans >= 10)[0]
-                if len(qr_cols) > 20:
-                    gaps_c = np.where(np.diff(qr_cols) > 5)[0]
-                    segs_c = np.split(qr_cols, gaps_c + 1)
-                    longest_col = max(segs_c, key=len)
-                    x0_n, x1_n = int(longest_col[0]), int(longest_col[-1])
-                    crop_box = (x0_n, y0_n, x1_n, y1_n)
-                    logger.info("Strategy 4: Located QR bbox via transition analysis: %s", crop_box)
-        except Exception as exc:
-            logger.warning("Strategy 4 transition scan failed: %s", exc)
-
-    # Apply detected crop box with generous quiet-zone padding
-    if crop_box:
-        x0, y0, x1, y1 = crop_box
-        qr_w, qr_h = x1 - x0, y1 - y0
-        # Use 8% padding each side so the quiet zone is never cut
-        pad_x = max(20, int(qr_w * 0.08))
-        pad_y = max(20, int(qr_h * 0.08))
-        final_box = (
-            max(0, x0 - pad_x),
-            max(0, y0 - pad_y),
-            min(w, x1 + pad_x),
-            min(h, y1 + pad_y),
+    def __init__(
+        self,
+        method: str,
+        description: str,
+        error_code: Optional[int] = None,
+        status_code: Optional[int] = None,
+    ) -> None:
+        self.method = method
+        self.description = description
+        self.error_code = error_code
+        self.status_code = status_code
+        super().__init__(
+            f"Telegram Stars API error on {method} "
+            f"(code={error_code or status_code}): {description}"
         )
-        logger.info("Final QR crop box: %s (original %dx%d)", final_box, w, h)
-        cropped = img.crop(final_box)
-        buf = io.BytesIO()
-        cropped.save(buf, format="PNG")
-        buf.seek(0)
-        return buf.getvalue()
-
-    # ----- Strategy 5: hardcoded fallback targeting Razorpay poster layout ----
-    # Razorpay posters typically have the QR centred in the upper portion.
-    logger.warning("All QR detection strategies failed; using hardcoded fallback crop")
-    fallback_box = (
-        int(w * 0.08),   # 8% from left
-        int(h * 0.05),   # 5% from top
-        int(w * 0.92),   # 92% from left
-        int(h * 0.70),   # 70% from top
-    )
-    cropped = img.crop(fallback_box)
-    buf = io.BytesIO()
-    cropped.save(buf, format="PNG")
-    buf.seek(0)
-    return buf.getvalue()
 
 
-def generate_clean_qr_image(upi_str: str) -> bytes:
+def normalize_stars_amount(amount: float | int) -> int:
     """
-    Generate clean cropped QR code image without merchant name or branding.
+    Telegram Stars (XTR) require whole positive integers (no fractional Stars).
+    Returns 0 for free/non-positive prices and at least 1 for paid channels.
     """
-    qr = qrcode.QRCode(
-        version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_M,
-        box_size=12,  # Larger modules = bigger/clearer QR
-        border=4,     # Standard quiet zone = 4 modules per QR spec
-    )
-    qr.add_data(upi_str)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return buf.getvalue()
+    val = float(amount or 0)
+    if val <= 0:
+        return 0
+    return max(1, int(round(val)))
 
 
-def extract_upi_vpa(upi_str: str) -> str:
-    """Extract payee VPA from upi://pay string."""
-    try:
-        qs = urllib.parse.parse_qs(urllib.parse.urlparse(upi_str).query)
-        return qs.get("pa", [""])[0]
-    except Exception:
-        return ""
-
-
-def verify_payment_signature(key_secret: str, order_id: str,
-                              payment_id: str, signature: str) -> bool:
+def make_order_id(channel_id: int) -> str:
     """
-    Verify Razorpay payment signature using HMAC-SHA256.
+    Generate a compact, unique order reference ID (<= 32 chars) suitable for both
+    Telegram invoice_payload (<= 128 bytes) and inline callback_data (<= 64 bytes).
     """
-    message = f"{order_id}|{payment_id}"
-    expected = hmac.new(
-        key_secret.encode("utf-8"),
-        message.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    return f"st_{int(channel_id)}_{int(time.time())}_{secrets.token_hex(3)}"
 
 
-def fetch_payment(client: razorpay.Client, payment_id: str) -> dict:
-    """Fetch payment details from Razorpay."""
-    return client.payment.fetch(payment_id)
+def build_invoice_payload(order_id: str) -> str:
+    """Build the Telegram invoice_payload string bound to a DB order_id."""
+    raw = str(order_id or "").strip()
+    if raw.startswith(STARS_PAYLOAD_PREFIX):
+        payload = raw
+    else:
+        payload = f"{STARS_PAYLOAD_PREFIX}{raw}"
+    return payload[:128]
 
 
-def verify_and_capture(client: razorpay.Client, key_secret: str,
-                        order_id: str, payment_id: str,
-                        signature: str, amount_paise: int) -> bool:
+def extract_order_id_from_payload(payload: str) -> str:
+    """Extract our DB order_id from an invoice_payload string."""
+    raw = str(payload or "").strip()
+    if raw.startswith(STARS_PAYLOAD_PREFIX):
+        return raw[len(STARS_PAYLOAD_PREFIX):].strip()
+    return raw
+
+
+def parse_incoming_star_transaction(tx: dict[str, Any]) -> Optional[dict[str, Any]]:
     """
-    Verify signature and capture the payment if authorized.
-    Returns True on success.
+    Normalize a raw Telegram StarTransaction dict into a flat incoming-payment dict.
+    Returns None for outgoing transactions (refunds / withdrawals) or non-user sources.
     """
-    if not verify_payment_signature(key_secret, order_id, payment_id, signature):
-        logger.warning("Signature mismatch for order %s", order_id)
-        return False
-    try:
-        payment = fetch_payment(client, payment_id)
-        if payment.get("status") in ("captured", "authorized"):
-            if payment["status"] == "authorized":
-                client.payment.capture(payment_id, {"amount": amount_paise})
-            return True
-    except Exception as exc:
-        logger.error("Capture failed: %s", exc)
-    return False
+    if not isinstance(tx, dict):
+        return None
+    if tx.get("receiver"):
+        return None
+    source = tx.get("source")
+    if not isinstance(source, dict) or source.get("type") != "user":
+        return None
+
+    charge_id = str(tx.get("id") or "").strip()
+    invoice_payload = str(source.get("invoice_payload") or "").strip()
+    order_id = extract_order_id_from_payload(invoice_payload)
+    user = source.get("user") if isinstance(source.get("user"), dict) else {}
+
+    return {
+        "charge_id": charge_id,
+        "order_id": order_id,
+        "invoice_payload": invoice_payload,
+        "amount": int(tx.get("amount") or 0),
+        "nanostar_amount": int(tx.get("nanostar_amount") or 0),
+        "date": int(tx.get("date") or 0),
+        "user_id": user.get("id"),
+        "username": user.get("username") or "",
+        "first_name": user.get("first_name") or "",
+        "transaction_type": str(source.get("transaction_type") or "invoice_payment"),
+    }
 
 
-def fetch_order(client: razorpay.Client, order_id: str) -> dict:
-    """Fetch order details from Razorpay."""
-    return client.order.fetch(order_id)
-
-
-def fetch_order_payments(client: razorpay.Client, order_id: str) -> list:
-    """Fetch payments associated with an order."""
-    res = client.order.payments(order_id)
-    return res.get("items", []) if isinstance(res, dict) else res
-
-
-def verify_webhook_signature(body: bytes, signature: str, secret: str) -> bool:
+class StarsWalletClient:
     """
-    Verify Razorpay webhook signature using HMAC-SHA256.
-    Returns True if secret is empty or signature is valid.
+    Async client for the dedicated Telegram Stars Wallet Bot (e.g. @Stars_wallet1_bot).
+
+    Because Telegram credits Stars to whichever bot issues the invoice, all
+    createInvoiceLink / answerPreCheckoutQuery / getStarTransactions / getMyStarBalance
+    calls run through this wallet bot token.
     """
-    if not secret:
-        return True
-    expected = hmac.new(
-        secret.encode("utf-8"),
-        body,
-        hashlib.sha256,
-    ).hexdigest()
-    return hmac.compare_digest(expected, signature)
+
+    def __init__(self, bot_token: str, default_username: str = "Stars_wallet1_bot") -> None:
+        self._token = (bot_token or "").strip()
+        self.username = (default_username or "Stars_wallet1_bot").lstrip("@").strip()
+        self.bot_id: int = int(self._token.split(":")[0]) if ":" in self._token else 0
+        self._api_client: Optional[httpx.AsyncClient] = None
+        self._poll_client: Optional[httpx.AsyncClient] = None
+        # High-water mark for chronological getStarTransactions tail pagination
+        self._tx_tail_offset: int = 0
+
+    @property
+    def configured(self) -> bool:
+        return bool(self._token and ":" in self._token)
+
+    def _sanitize(self, text: str) -> str:
+        if self._token:
+            return text.replace(self._token, "<REDACTED>")
+        return text
+
+    def _get_client(self, long_poll: bool = False) -> httpx.AsyncClient:
+        if long_poll:
+            if self._poll_client is None or self._poll_client.is_closed:
+                self._poll_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(45.0, connect=15.0),
+                    limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+                )
+            return self._poll_client
+
+        if self._api_client is None or self._api_client.is_closed:
+            self._api_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(20.0, connect=10.0),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return self._api_client
+
+    async def close(self) -> None:
+        """Close underlying HTTP connection pools cleanly."""
+        for attr in ("_api_client", "_poll_client"):
+            client = getattr(self, attr, None)
+            if client is not None and not client.is_closed:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+            setattr(self, attr, None)
+
+    async def _call(
+        self,
+        method: str,
+        payload: Optional[dict[str, Any]] = None,
+        *,
+        long_poll: bool = False,
+    ) -> Any:
+        if not self.configured:
+            raise StarsAPIError(method, "STARS_WALLET_BOT_TOKEN is not configured")
+
+        url = f"{TELEGRAM_API_BASE}/bot{self._token}/{method}"
+        client = self._get_client(long_poll=long_poll)
+        try:
+            resp = await client.post(url, json=payload or {})
+        except Exception as exc:
+            raise StarsAPIError(
+                method,
+                self._sanitize(f"Network error: {exc}"),
+            ) from None
+
+        try:
+            data = resp.json()
+        except Exception:
+            raise StarsAPIError(
+                method,
+                self._sanitize(f"Non-JSON response (HTTP {resp.status_code})"),
+                status_code=resp.status_code,
+            ) from None
+
+        if not data.get("ok"):
+            raise StarsAPIError(
+                method,
+                self._sanitize(str(data.get("description") or "Unknown API error")),
+                error_code=data.get("error_code"),
+                status_code=resp.status_code,
+            )
+        return data.get("result")
+
+    # ── Bot Identity & Long-Polling ────────────────────────────────────────────
+
+    async def get_me(self) -> dict[str, Any]:
+        me = await self._call("getMe")
+        if isinstance(me, dict):
+            if me.get("id"):
+                self.bot_id = int(me["id"])
+            if me.get("username"):
+                self.username = str(me["username"]).lstrip("@")
+        return me
+
+    async def delete_webhook(self, drop_pending_updates: bool = False) -> bool:
+        result = await self._call(
+            "deleteWebhook",
+            {"drop_pending_updates": bool(drop_pending_updates)},
+        )
+        return bool(result)
+
+    async def get_updates(
+        self,
+        offset: Optional[int] = None,
+        timeout: int = 25,
+        allowed_updates: Optional[list[str]] = None,
+    ) -> list[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "timeout": max(0, min(int(timeout), 30)),
+            "allowed_updates": allowed_updates or ["pre_checkout_query", "message"],
+        }
+        if offset is not None:
+            payload["offset"] = int(offset)
+        result = await self._call("getUpdates", payload, long_poll=True)
+        return result if isinstance(result, list) else []
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        parse_mode: str = "HTML",
+        reply_markup: Optional[dict[str, Any]] = None,
+        disable_web_page_preview: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "text": text,
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": disable_web_page_preview,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return await self._call("sendMessage", payload)
+
+    # ── Telegram Stars Payments (XTR) ──────────────────────────────────────────
+
+    async def create_invoice_link(
+        self,
+        title: str,
+        description: str,
+        order_id: str,
+        stars_amount: int | float,
+        label: str = "VIP Channel Access",
+    ) -> str:
+        """
+        Create a Telegram Stars (XTR) invoice link owned by the Stars Wallet Bot.
+        When any user pays this link, Telegram credits 100% of the Stars to the
+        wallet bot's balance and sends pre_checkout_query + successful_payment to it.
+        """
+        amount = normalize_stars_amount(stars_amount)
+        if amount < 1:
+            raise ValueError("Telegram Stars invoice amount must be at least 1 Star.")
+
+        clean_title = (title or "VIP Channel Access").strip()
+        if len(clean_title) > 32:
+            clean_title = clean_title[:31].rstrip() + "…"
+
+        clean_desc = (description or f"Instant access to {clean_title}").strip()
+        if len(clean_desc) > 255:
+            clean_desc = clean_desc[:252].rstrip() + "..."
+
+        clean_label = (label or "VIP Access").strip()[:32] or "VIP Access"
+        payload_str = build_invoice_payload(order_id)
+
+        result = await self._call(
+            "createInvoiceLink",
+            {
+                "title": clean_title,
+                "description": clean_desc,
+                "payload": payload_str,
+                "provider_token": "",
+                "currency": STARS_CURRENCY,
+                "prices": [{"label": clean_label, "amount": amount}],
+            },
+        )
+        if not isinstance(result, str) or not result.startswith("http"):
+            raise StarsAPIError("createInvoiceLink", f"Unexpected invoice URL: {result!r}")
+        return result
+
+    async def answer_pre_checkout_query(
+        self,
+        pre_checkout_query_id: str,
+        ok: bool = True,
+        error_message: Optional[str] = None,
+    ) -> bool:
+        """Respond to Telegram's pre_checkout_query (must be answered within 10s)."""
+        payload: dict[str, Any] = {
+            "pre_checkout_query_id": str(pre_checkout_query_id),
+            "ok": bool(ok),
+        }
+        if not ok:
+            payload["error_message"] = (
+                error_message or "This payment could not be processed. Please try again."
+            )[:255]
+        result = await self._call("answerPreCheckoutQuery", payload)
+        return bool(result)
+
+    async def get_my_star_balance(self) -> Optional[dict[str, int]]:
+        """
+        Fetch the wallet bot's current Telegram Stars balance via getMyStarBalance.
+        Returns {'amount': int, 'nanostar_amount': int} or None if unavailable.
+        """
+        try:
+            res = await self._call("getMyStarBalance")
+            if isinstance(res, dict) and "amount" in res:
+                return {
+                    "amount": int(res.get("amount") or 0),
+                    "nanostar_amount": int(res.get("nanostar_amount") or 0),
+                }
+        except StarsAPIError as exc:
+            logger.debug("getMyStarBalance unavailable: %s", exc)
+        return None
+
+    async def get_star_transactions(
+        self,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """
+        Return raw StarTransaction objects in chronological order (oldest first).
+        """
+        res = await self._call(
+            "getStarTransactions",
+            {
+                "offset": max(0, int(offset)),
+                "limit": max(1, min(int(limit), 100)),
+            },
+        )
+        if isinstance(res, dict):
+            txs = res.get("transactions")
+            if isinstance(txs, list):
+                return txs
+        return []
+
+    async def get_recent_incoming_transactions(
+        self,
+        tail_window: int = 100,
+        max_pages: int = 20,
+    ) -> list[dict[str, Any]]:
+        """
+        Efficiently fetch the most recent incoming user Star payments.
+
+        Because Telegram's getStarTransactions is chronological (oldest first),
+        this advances and caches `_tx_tail_offset` to the tail of the ledger while
+        always keeping at least `tail_window` transactions in view.
+        Returns normalized dicts ordered newest-first.
+        """
+        start_offset = max(0, self._tx_tail_offset - max(50, int(tail_window)))
+        offset = start_offset
+        collected: list[dict[str, Any]] = []
+
+        for _ in range(max_pages):
+            batch = await self.get_star_transactions(offset=offset, limit=100)
+            if not batch:
+                break
+            collected.extend(batch)
+            offset += len(batch)
+            if len(batch) < 100:
+                break
+
+        if offset > self._tx_tail_offset:
+            self._tx_tail_offset = offset
+
+        parsed: list[dict[str, Any]] = []
+        for raw_tx in reversed(collected):
+            item = parse_incoming_star_transaction(raw_tx)
+            if item:
+                parsed.append(item)
+        return parsed
+
+    async def find_star_payment(
+        self,
+        ref_id: str,
+        *,
+        full_scan_if_missing: bool = False,
+        max_full_pages: int = 25,
+    ) -> Optional[dict[str, Any]]:
+        """
+        Search incoming Telegram Star payments by order_id, invoice_payload,
+        or telegram_payment_charge_id.
+        """
+        needle = str(ref_id or "").strip()
+        if not needle:
+            return None
+        needle_order = extract_order_id_from_payload(needle)
+        needle_payload = build_invoice_payload(needle_order)
+
+        def _matches(item: dict[str, Any]) -> bool:
+            return (
+                item["charge_id"] == needle
+                or item["order_id"] == needle
+                or item["order_id"] == needle_order
+                or item["invoice_payload"] == needle
+                or item["invoice_payload"] == needle_payload
+            )
+
+        recent = await self.get_recent_incoming_transactions(tail_window=150)
+        for item in recent:
+            if _matches(item):
+                return item
+
+        if full_scan_if_missing and self._tx_tail_offset > 150:
+            offset = 0
+            for _ in range(max_full_pages):
+                batch = await self.get_star_transactions(offset=offset, limit=100)
+                if not batch:
+                    break
+                for raw_tx in reversed(batch):
+                    item = parse_incoming_star_transaction(raw_tx)
+                    if item and _matches(item):
+                        return item
+                offset += len(batch)
+                if len(batch) < 100 or offset >= self._tx_tail_offset:
+                    break
+
+        return None
+
+    async def refund_star_payment(
+        self,
+        user_id: int,
+        telegram_payment_charge_id: str,
+    ) -> bool:
+        """Refund a Telegram Stars payment by user_id and charge ID."""
+        result = await self._call(
+            "refundStarPayment",
+            {
+                "user_id": int(user_id),
+                "telegram_payment_charge_id": str(telegram_payment_charge_id),
+            },
+        )
+        return bool(result)

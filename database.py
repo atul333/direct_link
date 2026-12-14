@@ -508,9 +508,11 @@ def get_payment_by_order(db_path: str, order_id: str) -> Optional[sqlite3.Row]:
 
 
 def find_payment(db_path: str, identifier: str) -> Optional[sqlite3.Row]:
-    """Search for payment record by order_id, qr_id, or payment_id (supports CLP5000- prefix)."""
-    clean_id = identifier.replace("CLP5000-", "").strip()
-    raw_id = identifier.strip()
+    """Search for payment record by order_id, invoice_payload, or Star charge ID."""
+    raw_id = (identifier or "").strip()
+    clean_id = raw_id.replace("CLP5000-", "").strip()
+    if clean_id.startswith("stars:"):
+        clean_id = clean_id[len("stars:"):].strip()
     conn = get_connection(db_path)
     row = conn.execute("""
         SELECT * FROM payments 

@@ -23,7 +23,7 @@ User commands:
   /menu           — Browse available channels
   /mypurchases    — View purchased channels with anti-leak protected access
   /help           — Instructions & FAQ guide
-  /verify         — Manually verify a payment by Transaction ID
+  /verify         — Manually verify a Telegram Stars payment by Charge/Order ID
 """
 
 import asyncio
@@ -45,8 +45,6 @@ from typing import Optional
 from PIL import Image, ImageOps
 
 import httpx
-import razorpay
-from aiohttp import web
 from dotenv import load_dotenv
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -57,7 +55,7 @@ from telegram.constants import ParseMode, ChatMemberStatus
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, filters, ContextTypes, ConversationHandler,
+    MessageHandler, PreCheckoutQueryHandler, filters, ContextTypes, ConversationHandler,
     ChatJoinRequestHandler, ChatMemberHandler, TypeHandler,
 )
 
@@ -74,15 +72,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── Config ─────────────────────────────────────────────────────────────────────
-BOT_TOKEN          = os.getenv("BOT_TOKEN", "")
-BOT_ID             = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
-BOT_USERNAME       = os.getenv("BOT_USERNAME", "DirectChannelLink_A1_bot")
-ADMIN_IDS          = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
-RZP_KEY_ID         = os.getenv("RAZORPAY_KEY_ID", "")
-RZP_KEY_SECRET     = os.getenv("RAZORPAY_KEY_SECRET", "")
-RZP_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
-WEBHOOK_PORT       = int(os.getenv("WEBHOOK_PORT", "5000"))
-DB_PATH            = os.getenv("DATABASE_PATH", "bot_data.db")
+BOT_TOKEN                 = os.getenv("BOT_TOKEN", "")
+BOT_ID                    = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
+BOT_USERNAME              = os.getenv("BOT_USERNAME", "DirectChannelLink_A1_bot")
+STARS_WALLET_BOT_TOKEN    = os.getenv("STARS_WALLET_BOT_TOKEN", "").strip()
+STARS_WALLET_BOT_USERNAME = os.getenv("STARS_WALLET_BOT_USERNAME", "Stars_wallet1_bot").lstrip("@").strip()
+ADMIN_IDS                 = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
+DB_PATH                   = os.getenv("DATABASE_PATH", "bot_data.db")
 BROADCAST_DELAY    = float(os.getenv("BROADCAST_DELAY", "0.05"))
 MAIN_CHANNEL_ID    = os.getenv("MAIN_CHANNEL_ID", "")
 MANDATORY_CHANNELS_RAW = os.getenv("MANDATORY_CHANNELS", "-1003833649347,-1003962377737,-1004296919279")
@@ -298,8 +294,40 @@ def is_admin(user_id: int) -> bool:
 
 
 
-def rzp_client() -> razorpay.Client:
-    return pay.get_razorpay_client(RZP_KEY_ID, RZP_KEY_SECRET)
+_STARS_WALLET_CLIENT: Optional[pay.StarsWalletClient] = None
+
+
+def is_dedicated_stars_wallet() -> bool:
+    """True when Stars payments are collected in a separate wallet bot (e.g. @Stars_wallet1_bot)."""
+    return bool(STARS_WALLET_BOT_TOKEN and STARS_WALLET_BOT_TOKEN != BOT_TOKEN)
+
+
+def get_stars_wallet() -> pay.StarsWalletClient:
+    """Return the singleton Telegram Stars Wallet Bot client."""
+    global _STARS_WALLET_CLIENT
+    if _STARS_WALLET_CLIENT is None:
+        token = STARS_WALLET_BOT_TOKEN or BOT_TOKEN
+        uname = STARS_WALLET_BOT_USERNAME if STARS_WALLET_BOT_TOKEN else BOT_USERNAME
+        if not STARS_WALLET_BOT_TOKEN:
+            logger.warning(
+                "STARS_WALLET_BOT_TOKEN is not set in .env; falling back to main BOT_TOKEN for Stars."
+            )
+        _STARS_WALLET_CLIENT = pay.StarsWalletClient(token, default_username=uname)
+    return _STARS_WALLET_CLIENT
+
+
+def format_stars(
+    amount: float | int | None,
+    *,
+    with_emoji: bool = True,
+    free_label: str = "FREE",
+) -> str:
+    """Format a channel/payment amount in Telegram Stars (whole integers)."""
+    stars = pay.normalize_stars_amount(amount or 0)
+    if stars <= 0:
+        return free_label
+    unit = "Star" if stars == 1 else "Stars"
+    return f"⭐ {stars} {unit}" if with_emoji else f"{stars} {unit}"
 
 
 _ADULT_MENU_EMOJIS = [
@@ -402,7 +430,7 @@ def build_menu_text(
         "<blockquote><b>🔞 EXCLUSIVE VIP CHANNELS DIRECTORY 🔥</b></blockquote>\n"
         "<blockquote>✨ Select any VIP channel below to view full details, perks & unlock instant access:\n\n"
         "💰 <i>Tap the sort buttons below to sort channels by price (Low ➔ High or High ➔ Low)</i>\n"
-        "⚡ <i>Instant automated UPI payment • Protected 1-click delivery</i>\n"
+        "⭐ <i>Instant Telegram Stars payment • Protected 1-click delivery</i>\n"
         f"{page_line}"
         "──────────────────────────\n"
         f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
@@ -428,7 +456,7 @@ def format_channel_menu_label(c, index: int = 1, target_em: float = 50.0) -> str
 
     lead_emoji = _ADULT_MENU_EMOJIS[(max(1, index) - 1) % len(_ADULT_MENU_EMOJIS)]
     price_val = float(row_get(c, "price_inr", 0) or 0)
-    price_tag = "FREE" if price_val <= 0 else f"₹{price_val:.0f}"
+    price_tag = format_stars(price_val, with_emoji=False, free_label="FREE")
 
     videos_badge = _format_media_badge(row_get(c, "media_counts") or "")
     safe_name = f"\u2066{clean_name}\u2069\u200e"
@@ -586,7 +614,7 @@ def build_post_channel_keyboard(
 
     buttons = [[InlineKeyboardButton("➕ Paste New Invite Link", callback_data="post_ch:new")]]
     for c in page_channels:
-        p_label = "FREE 🎁" if (is_free or float(c["price_inr"] or 0) <= 0) else f"₹{c['price_inr']:.0f}"
+        p_label = "FREE 🎁" if (is_free or float(c["price_inr"] or 0) <= 0) else format_stars(c["price_inr"])
         buttons.append([InlineKeyboardButton(
             f"📌 [#{c['id']}] {(c['name'] or '')[:26]} ({p_label})",
             callback_data=f"post_ch:{c['id']}"
@@ -1033,15 +1061,14 @@ async def send_protected_channel_link(bot, user_id: int, channel: db.sqlite3.Row
 
 _PAYMENT_LOCKS: dict[str, asyncio.Lock] = {}
 _PAID_ORDER_CACHE: set[str] = set()
-_ACTIVE_QR_WATCHERS: dict[str, float] = {}
 
 
-async def _delete_qr_message_safe(bot, chat_id: int, message_id: int, user_id: int) -> None:
+async def _delete_payment_message_safe(bot, chat_id: int, message_id: int, user_id: int) -> None:
     try:
         await bot.delete_message(chat_id=chat_id, message_id=message_id)
-        logger.info("Deleted QR payment message for user %d (msg_id=%s)", user_id, message_id)
+        logger.info("Deleted Stars checkout message for user %d (msg_id=%s)", user_id, message_id)
     except Exception as exc:
-        logger.debug("Could not delete QR message for user %d: %s", user_id, exc)
+        logger.debug("Could not delete checkout message for user %d: %s", user_id, exc)
 
 
 async def _notify_admins_of_sale(
@@ -1063,28 +1090,30 @@ async def _notify_admins_of_sale(
         raw_payment_id = re.sub(r"^CLP\d+-", "", str(payment_id or "")).strip() or "N/A"
         raw_order_id = re.sub(r"^CLP\d+-", "", str(order_id or "")).strip() or "N/A"
 
+        wallet = get_stars_wallet()
+        wallet_uname = wallet.username or STARS_WALLET_BOT_USERNAME or BOT_USERNAME
         safe_full_name = html.escape(full_name or "Telegram User")
         safe_channel_name = html.escape(str(channel_name or f"Channel #{channel_id}"))
         admin_text = (
-            "<blockquote><b>💸 New Sale! Payment Auto-Approved</b></blockquote>\n"
+            "<blockquote><b>⭐ New Sale! Payment Auto-Approved</b></blockquote>\n"
             "<blockquote>"
             f"👤 <b>User ID:</b> <code>{user_id}</code>\n"
             f"👤 <b>Username:</b> {html.escape(uname)}\n"
             f"👤 <b>Name:</b> {safe_full_name}\n"
             f"🏷️ <b>Channel:</b> <b>{safe_channel_name}</b> (<code>#{channel_id}</code>)\n"
             f"🆔 <b>Channel ID:</b> <code>#{channel_id}</code>\n"
-            f"💰 <b>Amount Paid:</b> <b>₹{amount:.0f}</b>\n"
-            f"💳 <b>Razorpay Payment ID:</b> <code>{html.escape(raw_payment_id)}</code>\n"
-            f"🧾 <b>Razorpay QR / Ref ID:</b> <code>{html.escape(raw_order_id)}</code>\n"
-            f"🔒 <b>Isolated Port:</b> <code>{WEBHOOK_PORT}</code>\n"
-            f"📲 <b>Method:</b> {html.escape(str(method or 'UPI / Auto'))}\n"
+            f"⭐ <b>Stars Paid:</b> <b>{format_stars(amount, free_label='⭐ 0 Stars')}</b>\n"
+            f"💫 <b>Star Charge ID:</b> <code>{html.escape(raw_payment_id)}</code>\n"
+            f"🧾 <b>Order Ref ID:</b> <code>{html.escape(raw_order_id)}</code>\n"
+            f"🏦 <b>Stars Wallet:</b> @{html.escape(wallet_uname)}\n"
+            f"📲 <b>Method:</b> {html.escape(str(method or 'Telegram Stars'))}\n"
             f"⏱️ <b>Time:</b> {now_str}</blockquote>\n\n"
-            f"✅ <i>Access link delivered with anti-leak protection! (Port {WEBHOOK_PORT} only)</i>"
+            f"✅ <i>Access link delivered with anti-leak protection!</i>"
         )
         for aid in get_admin_ids():
             try:
                 await bot.send_message(chat_id=aid, text=admin_text, parse_mode=ParseMode.HTML)
-                logger.info("Admin %d notified of payment %s", aid, payment_id)
+                logger.info("Admin %d notified of Stars payment %s", aid, payment_id)
             except Exception as exc:
                 logger.error("Failed to notify admin %d: %s", aid, exc)
     except Exception as exc:
@@ -1099,10 +1128,10 @@ async def process_successful_payment(
     method: str | None = None,
 ) -> bool:
     """
-    Auto-approve payment with zero-latency link delivery:
-    1. Per-order lock prevents duplicate delivery if webhook + fast-watcher fire simultaneously
+    Auto-approve a Telegram Stars payment with zero-latency link delivery:
+    1. Per-order lock prevents duplicate delivery if wallet update + backup poller fire simultaneously
     2. Mark paid & grant access in DB
-    3. Deliver protected channel link AND delete QR message concurrently
+    3. Deliver protected channel link AND delete Stars checkout message concurrently
     4. Notify all admins in a background task so buyer never waits
     """
     lock = _PAYMENT_LOCKS.get(order_id)
@@ -1111,13 +1140,12 @@ async def process_successful_payment(
         _PAYMENT_LOCKS[order_id] = lock
 
     async with lock:
-        _ACTIVE_QR_WATCHERS.pop(order_id, None)
         if order_id in _PAID_ORDER_CACHE:
             return True
 
         payment = await asyncio.to_thread(db.get_payment_by_order, DB_PATH, order_id)
         if not payment:
-            logger.warning("No payment record found for order %s", order_id)
+            logger.warning("No payment record found for Stars order %s", order_id)
             return False
 
         already_paid = (payment["status"] == "paid")
@@ -1127,34 +1155,34 @@ async def process_successful_payment(
 
         if not already_paid:
             await asyncio.to_thread(db.confirm_payment, DB_PATH, order_id, payment_id)
-            QR_CACHE.pop((user_id, channel_id), None)
+            STARS_INVOICE_CACHE.pop((user_id, channel_id), None)
             logger.info(
-                "Payment confirmed in DB: order=%s, payment=%s, user=%d, channel=%d",
-                order_id, payment_id, user_id, channel_id,
+                "Stars payment confirmed in DB: order=%s, charge_id=%s, user=%d, channel=%d, stars=%s",
+                order_id, payment_id, user_id, channel_id, amount,
             )
         else:
             _PAID_ORDER_CACHE.add(order_id)
-            logger.info("Payment %s already marked as paid.", order_id)
+            logger.info("Stars payment %s already marked as paid.", order_id)
             return True
 
         _PAID_ORDER_CACHE.add(order_id)
         channel = await db_get_channel(channel_id)
 
-        # Look up QR message to delete (in-memory cache first, DB fallback)
-        qr_msg_info = QR_MESSAGE_CACHE.pop(order_id, None) or QR_MESSAGE_CACHE.pop(user_id, None)
-        if not qr_msg_info:
-            qr_msg_info = (
+        # Look up checkout prompt message to delete (in-memory cache first, DB fallback)
+        pay_msg_info = PAYMENT_MESSAGE_CACHE.pop(order_id, None) or PAYMENT_MESSAGE_CACHE.pop(user_id, None)
+        if not pay_msg_info:
+            pay_msg_info = (
                 await asyncio.to_thread(db.get_qr_message_info, DB_PATH, order_id)
                 or await asyncio.to_thread(db.get_latest_qr_message_for_user, DB_PATH, user_id)
             )
 
-        # Deliver channel link to buyer AND delete QR message concurrently for instant delivery!
+        # Deliver channel link to buyer AND delete checkout card concurrently for instant delivery!
         tasks = []
         if channel:
             tasks.append(send_protected_channel_link(bot, user_id, channel))
-        if qr_msg_info:
+        if pay_msg_info:
             tasks.append(
-                _delete_qr_message_safe(bot, qr_msg_info["chat_id"], qr_msg_info["message_id"], user_id)
+                _delete_payment_message_safe(bot, pay_msg_info["chat_id"], pay_msg_info["message_id"], user_id)
             )
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -1169,278 +1197,278 @@ async def process_successful_payment(
         return True
 
 
+async def _validate_star_pre_checkout(payload: str, from_user_id: int) -> tuple[bool, Optional[str]]:
+    """
+    Validate an incoming Telegram Stars pre_checkout_query before approving it.
+    Prevents double-charging users who already own access or paying for inactive channels.
+    """
+    order_id = pay.extract_order_id_from_payload(payload)
+    if not order_id:
+        return False, "Invalid payment reference. Please tap Buy again in the bot."
 
-async def handle_razorpay_webhook(request: web.Request) -> web.Response:
-    """Process incoming Razorpay webhook events with strict bot and port isolation."""
+    payment = await asyncio.to_thread(db.get_payment_by_order, DB_PATH, order_id)
+    if not payment:
+        return False, "This payment link has expired. Please tap Buy again in the bot."
+
+    if payment["status"] == "paid" or order_id in _PAID_ORDER_CACHE:
+        return False, "You already paid for this channel! Check your bot chat or /mypurchases."
+
+    channel_id = payment["channel_id"]
+    if from_user_id and await db_has_access(from_user_id, channel_id):
+        return False, "You already have access to this channel! Use /mypurchases in the bot."
+
+    channel = await db_get_channel(channel_id)
+    if not channel or not row_get(channel, "is_active", 1):
+        return False, "This channel is currently unavailable."
+
+    return True, None
+
+
+async def _handle_wallet_bot_update(
+    main_bot: Bot,
+    wallet: pay.StarsWalletClient,
+    upd: dict,
+) -> None:
+    """Handle one update received by the dedicated Stars Wallet Bot (@Stars_wallet1_bot)."""
     try:
-        body = await request.read()
-        sig = request.headers.get("X-Razorpay-Signature", "")
-
-        if RZP_WEBHOOK_SECRET:
-            if not pay.verify_webhook_signature(body, sig, RZP_WEBHOOK_SECRET):
-                logger.warning("Invalid Razorpay webhook signature from %s", request.remote)
-                return web.Response(status=400, text="Invalid signature")
-
-        data = json.loads(body.decode("utf-8"))
-        event = data.get("event", "")
-        logger.info("Razorpay webhook event received on port %d: %s", WEBHOOK_PORT, event)
-
-        if event in ("order.paid", "payment.captured", "qr_code.credited"):
-            payload = data.get("payload", {})
-            payment_entity = payload.get("payment", {}).get("entity", {})
-            order_entity = payload.get("order", {}).get("entity", {})
-            qr_entity = payload.get("qr_code", {}).get("entity", {})
-
-            # Consolidate notes from qr_code, order, and payment entities
-            notes = {}
-            for ent in (qr_entity, order_entity, payment_entity):
-                if ent and isinstance(ent.get("notes"), dict):
-                    notes.update(ent["notes"])
-
-            # 1. Port isolation check — ignore events intended for another bot's port
-            req_port = str(notes.get("port") or notes.get("webhook_port") or "").strip()
-            if req_port and req_port != str(WEBHOOK_PORT):
-                logger.info(
-                    "Webhook port mismatch: event port is %s, this bot listens on %s. Ignored.",
-                    req_port, WEBHOOK_PORT,
-                )
-                return web.json_response({
-                    "status": "ignored",
-                    "reason": "different_port",
-                    "received_port": req_port,
-                    "bot_port": WEBHOOK_PORT,
-                })
-
-            # 2. Bot ID / Bot Number isolation check
-            req_bot_id = str(notes.get("bot_id") or notes.get("bot_number") or "").strip()
-            if req_bot_id and str(BOT_ID) and req_bot_id != str(BOT_ID):
-                logger.info(
-                    "Webhook bot_id mismatch: event bot_id is %s, this bot is %s. Ignored.",
-                    req_bot_id, BOT_ID,
-                )
-                return web.json_response({
-                    "status": "ignored",
-                    "reason": "different_bot_id",
-                    "received_bot_id": req_bot_id,
-                    "this_bot_id": str(BOT_ID),
-                })
-
-            # 3. Bot username isolation check
-            bot_tag = str(notes.get("bot") or notes.get("bot_username") or "").strip()
-            if bot_tag and BOT_USERNAME and bot_tag.lower() != BOT_USERNAME.lower():
-                logger.info(
-                    "Webhook bot_username mismatch: event bot is '%s', this bot is '%s'. Ignored.",
-                    bot_tag, BOT_USERNAME,
-                )
-                return web.json_response({
-                    "status": "ignored",
-                    "reason": "different_bot",
-                    "received_bot": bot_tag,
-                    "this_bot": BOT_USERNAME,
-                })
-
-            # 4. Reference ID extraction
-            ref_id = (
-                payment_entity.get("order_id") or
-                qr_entity.get("id") or
-                order_entity.get("id") or
-                notes.get("qr_id") or
-                notes.get("order_id")
+        # 1. Pre-Checkout Query — MUST be answered within 10 seconds!
+        pcq = upd.get("pre_checkout_query")
+        if isinstance(pcq, dict):
+            pcq_id = str(pcq.get("id") or "")
+            payload = str(pcq.get("invoice_payload") or "")
+            from_uid = int((pcq.get("from") or {}).get("id") or 0)
+            ok, err_msg = await _validate_star_pre_checkout(payload, from_uid)
+            await wallet.answer_pre_checkout_query(pcq_id, ok=ok, error_message=err_msg)
+            logger.info(
+                "Stars wallet pre_checkout_query answered: ok=%s, user=%d, payload=%s",
+                ok, from_uid, payload,
             )
-            if not ref_id:
-                logger.info("Webhook event has no reference ID. Ignored.")
-                return web.json_response({"status": "ignored", "reason": "no_ref_id"})
+            return
 
-            # 5. Database record verification — ensures QR was generated in THIS bot's database
-            payment = await asyncio.to_thread(db.find_payment, DB_PATH, ref_id)
-            if not payment:
-                logger.info(
-                    "Webhook ref %s does not exist in this bot's database (%s). Ignored.",
-                    ref_id, DB_PATH,
-                )
-                return web.json_response({
-                    "status": "ignored",
-                    "reason": "not_in_db",
-                    "ref_id": ref_id,
-                })
+        msg = upd.get("message")
+        if not isinstance(msg, dict):
+            return
 
-            payment_id = payment_entity.get("id") or ""
-            amount_paise = payment_entity.get("amount") or order_entity.get("amount") or qr_entity.get("payment_amount") or 0
-            amount_inr = (amount_paise / 100.0) if amount_paise else None
-            method = payment_entity.get("method", "UPI QR Webhook")
+        chat = msg.get("chat") or {}
+        chat_id = int(chat.get("id") or 0)
+        from_user = msg.get("from") or {}
+        from_uid = int(from_user.get("id") or 0)
 
-            logger.info("Processing verified payment for this bot: ref_id=%s, payment_id=%s, amount=₹%s", ref_id, payment_id, amount_inr)
-            bot = request.app["bot"]
-            asyncio.create_task(
-                process_successful_payment(bot, payment["razorpay_order_id"], payment_id, amount_inr, method)
+        # 2. Successful Telegram Stars Payment — credit received in @Stars_wallet1_bot!
+        sp = msg.get("successful_payment")
+        if isinstance(sp, dict):
+            payload = str(sp.get("invoice_payload") or "")
+            order_id = pay.extract_order_id_from_payload(payload)
+            charge_id = str(sp.get("telegram_payment_charge_id") or "").strip()
+            total_stars = int(sp.get("total_amount") or 0)
+            logger.info(
+                "Stars wallet received successful_payment: order=%s, charge_id=%s, user=%d, stars=%d",
+                order_id, charge_id, from_uid, total_stars,
             )
 
-        return web.json_response({"status": "ok", "bot_id": str(BOT_ID), "port": WEBHOOK_PORT})
-    except Exception as exc:
-        logger.error("Razorpay webhook error: %s", exc)
-        return web.Response(status=500, text=str(exc))
-
-
-async def handle_health(request: web.Request) -> web.Response:
-    return web.json_response({
-        "status": "online",
-        "service": "Razorpay Auto-Approval Webhook",
-        "bot_id": BOT_ID,
-        "bot_number": str(BOT_ID),
-        "bot_username": BOT_USERNAME,
-        "port": WEBHOOK_PORT,
-    })
-
-
-async def start_webhook_server(bot) -> web.AppRunner:
-    """Start local aiohttp webhook server."""
-    web_app = web.Application()
-    web_app["bot"] = bot
-    web_app.router.add_post("/razorpay-webhook", handle_razorpay_webhook)
-    web_app.router.add_post("/razorpay_webhook", handle_razorpay_webhook)
-    web_app.router.add_post("/webhook/razorpay", handle_razorpay_webhook)
-    web_app.router.add_post("/webhook", handle_razorpay_webhook)
-    web_app.router.add_get("/razorpay-webhook", handle_health)
-    web_app.router.add_get("/razorpay_webhook", handle_health)
-    web_app.router.add_get("/", handle_health)
-    web_app.router.add_get("/health", handle_health)
-
-    runner = web.AppRunner(web_app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", WEBHOOK_PORT)
-    await site.start()
-    logger.info("Razorpay Webhook server running on http://0.0.0.0:%d/razorpay-webhook", WEBHOOK_PORT)
-    return runner
-
-
-async def _watch_single_qr_fast(bot, qr_id: str, amount_inr: float) -> None:
-    """
-    Dedicated per-QR fast watcher: polls Razorpay every 1.5s for the first 3 minutes
-    after a QR code is sent to a user so link delivery happens within ~1 second of payment.
-    """
-    client = rzp_client()
-    try:
-        while qr_id in _ACTIVE_QR_WATCHERS and qr_id not in _PAID_ORDER_CACHE:
-            refreshed_at = _ACTIVE_QR_WATCHERS.get(qr_id, 0.0)
-            age = time.time() - refreshed_at
-            if age > 600:
-                break
-            interval = 1.5 if age < 180 else 3.0
-            await asyncio.sleep(interval)
-
-            if qr_id in _PAID_ORDER_CACHE or qr_id not in _ACTIVE_QR_WATCHERS:
-                break
-
-            try:
-                payments_list = await asyncio.to_thread(pay.fetch_qr_payments, client, qr_id)
-                if payments_list:
-                    for item in payments_list:
-                        if item.get("status") in ("captured", "authorized"):
-                            payment_id = item.get("id")
-                            method = item.get("method", "UPI QR")
-                            logger.info("Fast QR watcher detected paid QR code in %.1fs: %s", age, qr_id)
-                            await process_successful_payment(
-                                bot, qr_id, payment_id, amount_inr, method
-                            )
-                            return
-            except Exception as exc:
-                logger.debug("Fast watcher error for %s: %s", qr_id, exc)
-    finally:
-        _ACTIVE_QR_WATCHERS.pop(qr_id, None)
-
-
-def start_qr_fast_watcher(bot, qr_id: str, amount_inr: float) -> None:
-    """Start or refresh the 1.5s high-speed watcher for an active QR code."""
-    if qr_id in _PAID_ORDER_CACHE:
-        return
-    already_watching = qr_id in _ACTIVE_QR_WATCHERS
-    _ACTIVE_QR_WATCHERS[qr_id] = time.time()
-    if not already_watching:
-        asyncio.create_task(_watch_single_qr_fast(bot, qr_id, amount_inr))
-
-
-async def _check_single_pending_payment(bot, client, p, sem: asyncio.Semaphore) -> None:
-    """Non-blocking worker for checking a single pending payment off the event loop."""
-    ref_id = p["razorpay_order_id"]
-    if ref_id in _PAID_ORDER_CACHE or ref_id in _ACTIVE_QR_WATCHERS:
-        return
-    async with sem:
-        try:
-            if ref_id.startswith("qr_"):
-                payments_list = await asyncio.to_thread(pay.fetch_qr_payments, client, ref_id)
-                if payments_list:
-                    for item in payments_list:
-                        if item.get("status") in ("captured", "authorized"):
-                            payment_id = item.get("id")
-                            method = item.get("method", "UPI QR")
-                            logger.info("Auto-poller detected paid QR code: %s", ref_id)
-                            await process_successful_payment(
-                                bot,
-                                ref_id,
-                                payment_id,
-                                p["amount_inr"],
-                                method,
-                            )
-                            break
-            else:
-                order = await asyncio.to_thread(pay.fetch_order, client, ref_id)
-                if order.get("status") == "paid" or order.get("amount_paid", 0) >= order.get("amount", 1):
-                    payments_list = await asyncio.to_thread(pay.fetch_order_payments, client, ref_id)
-                    payment_id = ""
-                    method = "Razorpay Poller"
-                    if payments_list:
-                        for item in payments_list:
-                            if item.get("status") in ("captured", "authorized"):
-                                payment_id = item.get("id")
-                                method = item.get("method", "UPI/Card")
-                                break
-                        if not payment_id and payments_list:
-                            payment_id = payments_list[0].get("id", "")
-
-                    logger.info("Auto-poller detected paid order: %s", ref_id)
-                    await process_successful_payment(
-                        bot,
-                        ref_id,
-                        payment_id or f"auto_{ref_id}",
-                        p["amount_inr"],
-                        method,
+            delivered = await process_successful_payment(
+                main_bot,
+                order_id,
+                charge_id or f"star_{order_id}",
+                float(total_stars) if total_stars > 0 else None,
+                "Telegram Stars",
+            )
+            if chat_id:
+                try:
+                    main_url = f"https://t.me/{BOT_USERNAME}"
+                    note = (
+                        f"✅ <b>Payment Received: {format_stars(total_stars)}</b>\n\n"
+                        f"🚀 Your private VIP channel link has been delivered in <b>@{html.escape(BOT_USERNAME)}</b>!\n"
+                        f"Tap below to open the bot and join your channel:"
+                        if delivered
+                        else f"✅ <b>Payment Received: {format_stars(total_stars)}</b>\n\n"
+                        f"Please open <b>@{html.escape(BOT_USERNAME)}</b> or contact {html.escape(ADMIN_CONTACT)} with Ref: <code>{html.escape(charge_id or order_id)}</code>"
                     )
-        except Exception as err:
-            logger.debug("Poller error checking %s: %s", ref_id, err)
+                    await wallet.send_message(
+                        chat_id=chat_id,
+                        text=note,
+                        reply_markup={
+                            "inline_keyboard": [[
+                                {"text": f"🚀 Open @{BOT_USERNAME}", "url": main_url}
+                            ]]
+                        },
+                    )
+                except Exception as send_exc:
+                    logger.debug("Optional receipt note on wallet bot skipped: %s", send_exc)
+            return
+
+        # 3. Direct private messages to @Stars_wallet1_bot (redirect users cleanly to main bot)
+        text = (msg.get("text") or "").strip()
+        if chat.get("type") == "private" and text and chat_id:
+            if is_admin(from_uid) and text.lower().startswith(("/balance", "/wallet", "/stats")):
+                bal = await wallet.get_my_star_balance()
+                bal_str = (
+                    format_stars(bal["amount"], free_label="⭐ 0 Stars")
+                    if bal is not None
+                    else "Unavailable"
+                )
+                await wallet.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        f"🏦 <b>Stars Wallet Status (@{html.escape(wallet.username)})</b>\n\n"
+                        f"⭐ <b>Current Star Balance:</b> <b>{bal_str}</b>\n"
+                        f"🤖 <b>Linked Store Bot:</b> @{html.escape(BOT_USERNAME)}"
+                    ),
+                )
+            else:
+                main_url = f"https://t.me/{BOT_USERNAME}"
+                await wallet.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        f"⭐ <b>Official Telegram Stars Payment Wallet</b>\n\n"
+                        f"This wallet securely collects Telegram Stars for <b>@{html.escape(BOT_USERNAME)}</b>.\n"
+                        f"To browse VIP channels, purchase access, or view your unlocked links, open the main bot below:"
+                    ),
+                    reply_markup={
+                        "inline_keyboard": [[
+                            {"text": f"🛍️ Open @{BOT_USERNAME}", "url": main_url}
+                        ]]
+                    },
+                )
+    except Exception as exc:
+        logger.error("Error handling Stars wallet bot update: %s", exc)
+
+
+async def stars_wallet_polling_worker(main_bot: Bot) -> None:
+    """
+    Long-polling background listener for the dedicated Telegram Stars Wallet Bot
+    (@Stars_wallet1_bot). Handles pre_checkout_query & successful_payment in real time
+    so Stars accumulate in @Stars_wallet1_bot while links are delivered from the main bot.
+    """
+    global STARS_WALLET_BOT_USERNAME
+    wallet = get_stars_wallet()
+    if not wallet.configured:
+        logger.error("Stars wallet polling worker cannot start: token not configured.")
+        return
+
+    try:
+        me = await wallet.get_me()
+        if me and me.get("username"):
+            STARS_WALLET_BOT_USERNAME = str(me["username"]).lstrip("@")
+        await wallet.delete_webhook(drop_pending_updates=False)
+        logger.info(
+            "Stars Wallet Bot authenticated & listening: @%s (ID: %s)",
+            wallet.username, wallet.bot_id,
+        )
+    except Exception as exc:
+        logger.error("Failed to initialize Stars Wallet Bot in startup: %s", exc)
+
+    offset: Optional[int] = None
+    while True:
+        try:
+            updates = await wallet.get_updates(
+                offset=offset,
+                timeout=25,
+                allowed_updates=["pre_checkout_query", "message"],
+            )
+            for upd in updates:
+                upd_id = upd.get("update_id")
+                if isinstance(upd_id, int):
+                    offset = upd_id + 1
+                asyncio.create_task(_handle_wallet_bot_update(main_bot, wallet, upd))
+        except asyncio.CancelledError:
+            logger.info("Stars Wallet Bot polling worker stopped.")
+            break
+        except pay.StarsAPIError as exc:
+            if exc.error_code == 409 or exc.status_code == 409:
+                logger.warning(
+                    "Stars Wallet Bot 409 Conflict (another instance polling @%s); retrying in 5s.",
+                    wallet.username,
+                )
+                await asyncio.sleep(5)
+            else:
+                logger.warning("Stars Wallet Bot polling API error: %s", exc)
+                await asyncio.sleep(3)
+        except Exception as exc:
+            logger.error("Unexpected error in stars_wallet_polling_worker: %s", exc)
+            await asyncio.sleep(3)
+
+
+async def handle_main_bot_pre_checkout(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Fallback pre_checkout_query handler on the main bot (used if no separate wallet token is set)."""
+    query = update.pre_checkout_query
+    if not query:
+        return
+    from_uid = query.from_user.id if query.from_user else 0
+    ok, err_msg = await _validate_star_pre_checkout(query.invoice_payload or "", from_uid)
+    await query.answer(ok=ok, error_message=err_msg)
+
+
+async def handle_main_bot_successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Fallback successful_payment handler on the main bot (used if no separate wallet token is set)."""
+    msg = update.effective_message
+    if not msg or not msg.successful_payment:
+        return
+    sp = msg.successful_payment
+    order_id = pay.extract_order_id_from_payload(sp.invoice_payload or "")
+    charge_id = str(sp.telegram_payment_charge_id or "").strip()
+    total_stars = int(sp.total_amount or 0)
+    await process_successful_payment(
+        ctx.bot,
+        order_id,
+        charge_id or f"star_{order_id}",
+        float(total_stars) if total_stars > 0 else None,
+        "Telegram Stars",
+    )
 
 
 async def poll_pending_payments(bot) -> None:
-    """Non-blocking tiered background task checking pending Razorpay QR codes & orders."""
-    logger.info("Payment auto-poller worker started (non-blocking tiered mode).")
-    sem = asyncio.Semaphore(10)
+    """
+    Backup reconciliation worker checking pending Telegram Stars orders against
+    the wallet bot's getStarTransactions ledger every 10s.
+    Ensures zero missed deliveries even across bot restarts.
+    """
+    logger.info("Telegram Stars backup payment reconciler started.")
     cycle = 0
     while True:
         try:
-            await asyncio.sleep(3)
+            await asyncio.sleep(10)
             cycle += 1
 
-            # Tier 1: Active recent QRs (last 15 minutes) — checked every 3s
             pending_orders = await asyncio.to_thread(
-                db.get_all_pending_payments, DB_PATH, minutes=15, limit=50
+                db.get_all_pending_payments, DB_PATH, minutes=120, limit=100
             )
 
-            # Tier 2: Older QRs (15 to 90 minutes) — checked once every ~30s + expire >2h stale rows
-            if cycle % 10 == 0:
-                older_orders = await asyncio.to_thread(
-                    db.get_all_pending_payments, DB_PATH, minutes=90, min_age_minutes=15, limit=30
-                )
-                if older_orders:
-                    pending_orders = list(pending_orders) + list(older_orders)
-                await asyncio.to_thread(db.expire_old_pending_payments, DB_PATH, 2)
+            # Periodically expire stale abandoned pending orders older than 24h
+            if cycle % 30 == 0:
+                await asyncio.to_thread(db.expire_old_pending_payments, DB_PATH, 24)
 
             if not pending_orders:
                 continue
 
-            client = rzp_client()
-            await asyncio.gather(
-                *(_check_single_pending_payment(bot, client, p, sem) for p in pending_orders),
-                return_exceptions=True,
-            )
+            pending_map = {
+                p["razorpay_order_id"]: p
+                for p in pending_orders
+                if p["razorpay_order_id"] and p["razorpay_order_id"] not in _PAID_ORDER_CACHE
+            }
+            if not pending_map:
+                continue
+
+            wallet = get_stars_wallet()
+            if not wallet.configured:
+                continue
+
+            recent_txs = await wallet.get_recent_incoming_transactions(tail_window=150)
+            for tx in recent_txs:
+                oid = tx.get("order_id") or ""
+                if oid and oid in pending_map:
+                    p = pending_map[oid]
+                    logger.info(
+                        "Stars backup reconciler detected paid order: order=%s, charge_id=%s, stars=%s",
+                        oid, tx["charge_id"], tx["amount"],
+                    )
+                    await process_successful_payment(
+                        bot,
+                        oid,
+                        tx["charge_id"] or f"star_sync_{oid}",
+                        float(tx["amount"]) if tx.get("amount") else p["amount_inr"],
+                        "Telegram Stars (Auto-Sync)",
+                    )
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -2415,7 +2443,7 @@ async def republish_channel_post(
 ) -> tuple[bool, str, Optional[int]]:
     """
     Reactivates a channel (keeping the same channel_id so all previous buyers retain access
-    and never see a QR code again) and re-publishes its promotional post (with its original
+    and never have to pay again) and re-publishes its promotional post (with its original
     deleted photo/video, price, and buy button) to the Main Channel.
 
     Returns (success: bool, status_or_error: str, message_id: Optional[int]).
@@ -2487,7 +2515,7 @@ async def republish_channel_post(
             f"<blockquote><b>🎁 EXCLUSIVE FREE VIP CHANNEL ACCESS 🎁</b></blockquote>\n"
             + (f"<blockquote>{custom_text}</blockquote>\n" if custom_text else "")
         )
-        price_line = "💰 <b>Access Fee:</b> <b>FREE (₹0) 🎁</b>\n"
+        price_line = "⭐ <b>Access Fee:</b> <b>FREE (0 Stars) 🎁</b>\n"
         payment_mode_line = "⚡ <b>Instant Access:</b> Zero Payment • 100% Free Join"
         action_line = "👇 <b>Tap the button below to join for free:</b>"
         channel_keyboard = InlineKeyboardMarkup([
@@ -2499,14 +2527,17 @@ async def republish_channel_post(
             + (f"<blockquote>{custom_text}</blockquote>\n" if custom_text else "")
         )
         if cross_price and cross_price > 0:
-            price_line = f"💰 <b>Access Fee:</b> <b>₹{price:.0f}</b> <s>₹{cross_price:.0f}</s> <i>(Limited Time Offer)</i>\n"
+            price_line = (
+                f"⭐ <b>Access Fee:</b> <b>{format_stars(price)}</b> "
+                f"<s>{format_stars(cross_price)}</s> <i>(Limited Time Offer)</i>\n"
+            )
         else:
-            price_line = f"💰 <b>Access Fee:</b> <b>₹{price:.0f}</b> <i>(Limited Time Offer)</i>\n"
-        payment_mode_line = "📲 <b>Payment Mode:</b> Any UPI App (PhonePe, GPay, Paytm, BHIM)"
+            price_line = f"⭐ <b>Access Fee:</b> <b>{format_stars(price)}</b> <i>(Limited Time Offer)</i>\n"
+        payment_mode_line = "⭐ <b>Payment Mode:</b> Telegram Stars (Instant 1-Tap Checkout)"
         action_line = "👇 <b>Tap the button below to unlock instant VIP access:</b>"
         channel_keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(
-                f"⚡ Unlock Instant Access — ₹{price:.0f} 🔓",
+                f"⭐ Unlock Instant Access — {format_stars(price, with_emoji=False)} 🔓",
                 url=f"https://t.me/{bot_username}?start=buy_{post_id}",
             )]
         ])
@@ -2666,7 +2697,7 @@ async def _notify_admins_of_dead_channels(
             safe_short_name = f"\u2066{short_name}\u2069\u200e"
             link = (row_get(ch, "link") or "").strip()
             price_val = float(row_get(ch, "price_inr", 0) or 0)
-            price_str = "FREE" if price_val <= 0 else f"₹{price_val:.0f}"
+            price_str = format_stars(price_val)
 
             if post_msg_ids:
                 msg_list = ", ".join(f"#{m}" for m in post_msg_ids[:5])
@@ -3263,7 +3294,7 @@ async def _run_checklinks_validation(
             ch_name = html.escape(str(ch_info.get("name") or f"Channel #{ch_info.get('id')}"))
             ch_id = ch_info.get("id")
             price_val = float(ch_info.get("price_inr") or 0)
-            price_str = "FREE" if price_val <= 0 else f"₹{price_val:.0f}"
+            price_str = format_stars(price_val)
             live_tag = "✅ Working" if is_alive else f"❌ {html.escape(detail)}"
             lines.append(
                 f"{i}. <code>{html.escape(a_link)}</code> — "
@@ -3634,10 +3665,9 @@ async def handle_my_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
 
 
 async def cb_check_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle user clicking 'Check Payment Status'."""
+    """Handle user clicking 'I've Paid — Check Status' for a Telegram Stars order."""
     query = update.callback_query
-    await query.answer()
-    ref_id = query.data.split(":")[1]
+    ref_id = query.data.split(":", 1)[1]
 
     payment = await asyncio.to_thread(db.get_payment_by_order, DB_PATH, ref_id)
     if not payment:
@@ -3651,173 +3681,132 @@ async def cb_check_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
             await send_protected_channel_link(ctx.bot, query.from_user.id, channel)
         return
 
-    # Check live with Razorpay API in a worker thread so event loop never blocks
+    # Check live with Telegram Stars Wallet Bot ledger (getStarTransactions)
     try:
-        client = rzp_client()
-        if ref_id.startswith("qr_"):
-            payments_list = await asyncio.to_thread(pay.fetch_qr_payments, client, ref_id)
-            if payments_list:
-                for item in payments_list:
-                    if item.get("status") in ("captured", "authorized"):
-                        payment_id = item.get("id")
-                        method = item.get("method", "UPI QR")
-                        await process_successful_payment(
-                            ctx.bot,
-                            ref_id,
-                            payment_id,
-                            payment["amount_inr"],
-                            method,
-                        )
-                        await query.answer("🎉 Payment verified! Access unlocked.", show_alert=True)
-                        return
-            await query.answer("⏳ Payment not detected yet. Please scan and pay with any UPI app.", show_alert=True)
-        else:
-            order = await asyncio.to_thread(pay.fetch_order, client, ref_id)
-            if order.get("status") == "paid" or order.get("amount_paid", 0) >= order.get("amount", 1):
-                payments_list = await asyncio.to_thread(pay.fetch_order_payments, client, ref_id)
-                payment_id = ""
-                method = "Instant Check"
-                if payments_list:
-                    for item in payments_list:
-                        if item.get("status") in ("captured", "authorized"):
-                            payment_id = item.get("id")
-                            method = item.get("method", "UPI/Card")
-                            break
-                await process_successful_payment(
-                    ctx.bot,
-                    ref_id,
-                    payment_id or f"check_{ref_id}",
-                    payment["amount_inr"],
-                    method,
-                )
-                await query.answer("🎉 Payment verified! Access unlocked.", show_alert=True)
-            else:
-                await query.answer("⏳ Payment not detected yet. Please complete payment first.", show_alert=True)
+        wallet = get_stars_wallet()
+        tx = await wallet.find_star_payment(ref_id)
+        if tx and tx.get("charge_id"):
+            await process_successful_payment(
+                ctx.bot,
+                ref_id,
+                tx["charge_id"],
+                float(tx["amount"]) if tx.get("amount") else payment["amount_inr"],
+                "Telegram Stars",
+            )
+            await query.answer("🎉 Stars payment verified! Access unlocked.", show_alert=True)
+            return
+        await query.answer(
+            "⏳ Stars payment not detected yet. Please tap '⭐ Pay ... Now' and complete checkout first.",
+            show_alert=True,
+        )
     except Exception as exc:
         logger.error("Error in cb_check_payment for %s: %s", ref_id, exc)
-        await query.answer("⚠️ Verifying with payment network... Link will be delivered automatically upon completion.", show_alert=True)
-
-
-
-# In-memory QR cache: (user_id, channel_id) -> {"qr_id": ..., "qr_bytes": ..., "vpa": ..., "created_at": ...}
-QR_CACHE: dict[tuple[int, int], dict] = {}
-_QR_INFLIGHT_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
-
-# Tracks the QR payment photo message per user so it can be deleted after payment
-# user_id -> {"chat_id": int, "message_id": int}
-QR_MESSAGE_CACHE: dict[int, dict] = {}
-
-
-def _blocking_get_or_create_qr(
-    user_id: int, channel_id: int, price: float, channel_name: str, post_id: int | None = None
-) -> tuple[str, bytes, str]:
-    """
-    Blocking helper (runs in a thread via asyncio.to_thread).
-    Returns (qr_id, qr_img_bytes, vpa).
-    Caches dynamic QRs for 10 minutes so repeated clicks reuse the valid dynamic QR.
-    """
-    key = (user_id, channel_id)
-    now = time.time()
-    if key in QR_CACHE:
-        cached = QR_CACHE[key]
-        if now - cached["created_at"] < 600 and cached.get("price") == price:
-            return cached["qr_id"], cached["qr_bytes"], cached["vpa"]
-
-    client = rzp_client()
-    notes = {
-        "user_id": str(user_id),
-        "channel_id": str(channel_id),
-        "bot": BOT_USERNAME,
-        "bot_username": BOT_USERNAME,
-        "bot_id": str(BOT_ID),
-        "bot_number": str(BOT_ID),
-        "port": str(WEBHOOK_PORT),
-        "webhook_port": str(WEBHOOK_PORT),
-    }
-    if post_id:
-        notes["post_id"] = str(post_id)
-
-    qr = pay.create_upi_qr(
-        client,
-        amount_inr=price,
-        name=channel_name,
-        notes=notes,
-    )
-    qr_id = qr["id"]
-    image_url = qr.get("image_url") or f"https://api.razorpay.com/v1/l/qrcode/{qr_id}"
-
-    try:
-        qr_img_bytes = pay.download_and_crop_razorpay_qr(image_url, qr_id=qr_id)
-    except Exception as exc:
-        logger.error("Failed to download/crop Razorpay QR from %s: %s", image_url, exc)
-        try:
-            qr_img_bytes = pay.generate_clean_qr_image(f"upi://pay?am={price:.2f}&cu=INR")
-        except Exception:
-            qr_img_bytes = b""
-
-    vpa = ""
-
-    # Record in database for background polling & verification
-    db.create_payment(DB_PATH, user_id, channel_id, qr_id, price)
-
-    QR_CACHE[key] = {
-        "qr_id": qr_id,
-        "qr_bytes": qr_img_bytes,
-        "vpa": vpa,
-        "price": price,
-        "created_at": now,
-    }
-    return qr_id, qr_img_bytes, vpa
-
-
-async def get_or_create_qr_code(
-    user_id: int, channel_id: int, price: float, channel_name: str, post_id: int | None = None
-) -> tuple[str, bytes, str]:
-    """Async wrapper — deduplicates concurrent requests per (user_id, channel_id) and runs in a thread pool."""
-    key = (user_id, channel_id)
-    now = time.time()
-    cached = QR_CACHE.get(key)
-    if cached and (now - cached["created_at"] < 600) and cached.get("price") == price:
-        return cached["qr_id"], cached["qr_bytes"], cached["vpa"]
-
-    lock = _QR_INFLIGHT_LOCKS.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _QR_INFLIGHT_LOCKS[key] = lock
-
-    async with lock:
-        now = time.time()
-        cached = QR_CACHE.get(key)
-        if cached and (now - cached["created_at"] < 600) and cached.get("price") == price:
-            return cached["qr_id"], cached["qr_bytes"], cached["vpa"]
-        return await asyncio.to_thread(
-            _blocking_get_or_create_qr, user_id, channel_id, price, channel_name, post_id
+        await query.answer(
+            "⚠️ Verifying with Telegram Stars... Your link will be delivered automatically right after payment.",
+            show_alert=True,
         )
 
 
-def build_qr_payment_caption(
-    channel_name: str,
+# In-memory Stars invoice cache: (user_id, channel_id) -> {"order_id": ..., "invoice_url": ..., "stars": ..., "created_at": ...}
+STARS_INVOICE_CACHE: dict[tuple[int, int], dict] = {}
+_INVOICE_INFLIGHT_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
+
+# Tracks the active Stars payment prompt message per user/order so it is auto-deleted after payment
+PAYMENT_MESSAGE_CACHE: dict[int | str, dict] = {}
+
+
+async def get_or_create_stars_invoice(
+    user_id: int,
+    channel_id: int,
     price: float,
-    qr_id: str,
+    channel_name: str,
+    post_id: int | None = None,
+) -> tuple[str, str, int]:
+    """
+    Create (or reuse within 15 min) a Telegram Stars (XTR) invoice link owned by
+    the dedicated Stars Wallet Bot (@Stars_wallet1_bot) and record the pending order in DB.
+    Returns (order_id, invoice_url, stars_amount).
+    """
+    stars = pay.normalize_stars_amount(price)
+    if stars < 1:
+        raise ValueError("Paid channel price must be at least 1 Star.")
+
+    key = (user_id, channel_id)
+    now = time.time()
+    cached = STARS_INVOICE_CACHE.get(key)
+    if (
+        cached
+        and (now - cached["created_at"] < 900)
+        and cached.get("stars") == stars
+        and cached.get("order_id") not in _PAID_ORDER_CACHE
+    ):
+        return cached["order_id"], cached["invoice_url"], cached["stars"]
+
+    lock = _INVOICE_INFLIGHT_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _INVOICE_INFLIGHT_LOCKS[key] = lock
+
+    async with lock:
+        now = time.time()
+        cached = STARS_INVOICE_CACHE.get(key)
+        if (
+            cached
+            and (now - cached["created_at"] < 900)
+            and cached.get("stars") == stars
+            and cached.get("order_id") not in _PAID_ORDER_CACHE
+        ):
+            return cached["order_id"], cached["invoice_url"], cached["stars"]
+
+        order_id = pay.make_order_id(channel_id)
+        wallet = get_stars_wallet()
+        clean_title = (channel_name or f"VIP Channel #{channel_id}").strip()
+        desc = f"Instant protected VIP access to {clean_title} (#{channel_id})."
+        invoice_url = await wallet.create_invoice_link(
+            title=clean_title,
+            description=desc,
+            order_id=order_id,
+            stars_amount=stars,
+            label=f"VIP Access (#{channel_id})",
+        )
+
+        # Record pending order in database before handing the checkout link to the buyer
+        await asyncio.to_thread(db.create_payment, DB_PATH, user_id, channel_id, order_id, float(stars))
+
+        STARS_INVOICE_CACHE[key] = {
+            "order_id": order_id,
+            "invoice_url": invoice_url,
+            "stars": stars,
+            "created_at": now,
+        }
+        return order_id, invoice_url, stars
+
+
+def build_stars_payment_text(
+    channel_name: str,
+    stars: int,
+    order_id: str,
     cross_price: float | None = None,
 ) -> str:
-    """Short, clear QR payment caption so the user understands at a glance."""
-    if cross_price and cross_price > price:
-        price_str = f"<s>₹{cross_price:.0f}</s> <b>₹{price:.0f}</b>"
+    """Clear Telegram Stars checkout prompt shown inside the main bot."""
+    safe_name = html.escape((channel_name or "VIP Channel").strip())
+    cross_stars = pay.normalize_stars_amount(cross_price) if cross_price else 0
+    if cross_stars > stars:
+        price_str = f"<s>{format_stars(cross_stars)}</s> <b>{format_stars(stars)}</b>"
     else:
-        price_str = f"<b>₹{price:.0f}</b>"
+        price_str = f"<b>{format_stars(stars)}</b>"
 
     return (
-        f"<blockquote><b>👑 {channel_name}</b>\n"
-        f"💵 <b>Pay Amount:</b> {price_str}\n"
-        f"🧾 <b>Ref ID:</b> <code>{qr_id}</code></blockquote>\n"
-        f"<blockquote>📲 <b>Scan QR with any UPI App</b> <i>(GPay / PhonePe / Paytm)</i>\n"
-        f"⚡ <b>Channel link is sent here automatically in 3–5 sec after payment!</b>\n"
+        f"<blockquote><b>👑 {safe_name}</b>\n"
+        f"⭐ <b>Pay Amount:</b> {price_str}\n"
+        f"🧾 <b>Order Ref:</b> <code>{html.escape(order_id)}</code></blockquote>\n"
+        f"<blockquote>💫 <b>Tap the Telegram Stars button below for instant 1-tap checkout.</b>\n"
+        f"⚡ <b>Your private invite link is delivered right here automatically after payment!</b>\n"
         f"⚠️ <i>One-time link • Admin: {ADMIN_CONTACT}</i></blockquote>"
     )
 
 
-async def _background_send_qr(
+async def _background_send_stars_invoice(
     bot: Bot,
     user_id: int,
     chat_id: int,
@@ -3828,53 +3817,50 @@ async def _background_send_qr(
     cross_price: float | None = None,
     delete_msg_id: int | None = None,
 ) -> None:
-    """Background task: generates QR code off the hot path and sends ONLY the QR photo with a short message."""
+    """Create a Telegram Stars invoice link via the wallet bot and send the checkout card."""
     try:
-        qr_id, qr_img_bytes, _ = await get_or_create_qr_code(
+        order_id, invoice_url, stars = await get_or_create_stars_invoice(
             user_id, channel_id, price, channel_name, post_id=post_id
         )
     except Exception as exc:
-        logger.error("Background QR creation failed for user %d channel %d: %s", user_id, channel_id, exc)
+        logger.error("Stars invoice creation failed for user %d channel %d: %s", user_id, channel_id, exc)
         try:
             await bot.send_message(
                 chat_id=chat_id,
-                text="❌ Payment QR generation encountered a temporary delay. Please tap the buy button again.",
+                text="❌ Telegram Stars checkout encountered a temporary delay. Please tap the buy button again.",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
             pass
         return
 
-    caption_text = build_qr_payment_caption(channel_name, price, qr_id, cross_price=cross_price)
+    prompt_text = build_stars_payment_text(channel_name, stars, order_id, cross_price=cross_price)
     keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"⭐ Pay {format_stars(stars, with_emoji=False)} Now", url=invoice_url)],
+        [InlineKeyboardButton("🔄 I've Paid — Check Status", callback_data=f"check_pay:{order_id}")],
         [InlineKeyboardButton("« Browse All Channels", callback_data="back_menu")],
     ])
 
-    # Start 1.5s high-speed watcher for this QR immediately so payment is detected in ~1 second
-    start_qr_fast_watcher(bot, qr_id, price)
-
-    bio = io.BytesIO(qr_img_bytes)
-    bio.name = "qr.png"
     try:
-        qr_msg = await bot.send_photo(
+        pay_msg = await bot.send_message(
             chat_id=chat_id,
-            photo=bio,
-            caption=caption_text,
+            text=prompt_text,
             parse_mode=ParseMode.HTML,
             reply_markup=keyboard,
+            disable_web_page_preview=True,
         )
-        if qr_msg:
-            QR_MESSAGE_CACHE[user_id] = {
-                "chat_id": qr_msg.chat_id,
-                "message_id": qr_msg.message_id,
+        if pay_msg:
+            PAYMENT_MESSAGE_CACHE[user_id] = {
+                "chat_id": pay_msg.chat_id,
+                "message_id": pay_msg.message_id,
             }
-            QR_MESSAGE_CACHE[qr_id] = {
-                "chat_id": qr_msg.chat_id,
-                "message_id": qr_msg.message_id,
+            PAYMENT_MESSAGE_CACHE[order_id] = {
+                "chat_id": pay_msg.chat_id,
+                "message_id": pay_msg.message_id,
             }
             asyncio.create_task(
                 asyncio.to_thread(
-                    db.store_qr_message_id, DB_PATH, qr_id, qr_msg.chat_id, qr_msg.message_id
+                    db.store_qr_message_id, DB_PATH, order_id, pay_msg.chat_id, pay_msg.message_id
                 )
             )
         if delete_msg_id:
@@ -3883,7 +3869,7 @@ async def _background_send_qr(
             except Exception:
                 pass
     except Exception as exc:
-        logger.error("Failed to send QR photo to user %d: %s", user_id, exc)
+        logger.error("Failed to send Stars payment card to user %d: %s", user_id, exc)
 
 
 async def handle_start_buy_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, post_id: int) -> None:
@@ -3916,10 +3902,10 @@ async def handle_start_buy_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, 
         await send_protected_channel_link(ctx.bot, user.id, channel)
         return
 
-    # Send ONLY the QR code with short message (no extra message before it)
+    # Send Telegram Stars checkout card directly
     chat_id = update.effective_chat.id if update.effective_chat else user.id
     asyncio.create_task(
-        _background_send_qr(
+        _background_send_stars_invoice(
             bot=ctx.bot,
             user_id=user.id,
             chat_id=chat_id,
@@ -3955,10 +3941,10 @@ async def handle_start_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYP
         await send_protected_channel_link(ctx.bot, user.id, channel)
         return
 
-    # Send ONLY the QR code with short message (no extra message before it)
+    # Send Telegram Stars checkout card directly
     chat_id = update.effective_chat.id if update.effective_chat else user.id
     asyncio.create_task(
-        _background_send_qr(
+        _background_send_stars_invoice(
             bot=ctx.bot,
             user_id=user.id,
             chat_id=chat_id,
@@ -4000,7 +3986,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"🚀 <i>Get instant, lifetime, protected access to top exclusive VIP Telegram channels.</i></blockquote>\n"
         f"<blockquote><b>📖 HOW IT WORKS (3 SIMPLE STEPS):</b>\n"
         f"1️⃣ <b>Browse Channels:</b> Type /menu to view all available VIP channels & pricing.\n"
-        f"2️⃣ <b>Fast UPI Payment:</b> Scan the generated QR code with any UPI app (GPay/PhonePe/Paytm).\n"
+        f"2️⃣ <b>Fast Telegram Stars Payment:</b> Tap the ⭐ Pay button for instant 1-tap Telegram Stars checkout.\n"
         f"3️⃣ <b>Instant Delivery:</b> System automatically detects payment within seconds and sends your private invite link!</blockquote>\n"
         f"<blockquote><b>📌 QUICK SHORTCUTS:</b>\n"
         f"🛍️ /menu — Browse all channels & pricing\n"
@@ -4108,9 +4094,9 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "<blockquote>Welcome to the automated <b>Channel Link Provider</b>! Here is your complete guide:\n\n"
         "🛍️ <b>HOW TO PURCHASE VIP ACCESS:</b>\n"
         "1️⃣ <b>Browse:</b> Open /menu or tap the buy button on any channel post.\n"
-        "2️⃣ <b>QR Code:</b> The bot generates an instant, cropped UPI QR code for the exact price.\n"
-        "3️⃣ <b>Scan with Any UPI App:</b> Open PhonePe, Google Pay, Paytm, BHIM, or CRED.\n"
-        "4️⃣ <b>Instant Auto-Delivery:</b> Payment is auto-detected within 3–5 seconds and your private invite link is delivered instantly!\n"
+        "2️⃣ <b>Telegram Stars Checkout:</b> Tap the <b>⭐ Pay Stars Now</b> button to open Telegram's native Stars payment sheet.\n"
+        "3️⃣ <b>1-Tap Confirmation:</b> Confirm payment using your Telegram Stars balance.\n"
+        "4️⃣ <b>Instant Auto-Delivery:</b> Payment is verified immediately and your private invite link is delivered right here!\n"
         "5️⃣ <b>Join Promptly:</b> Tap '🚀 Join VIP Channel Now' to enter.</blockquote>\n"
         "<blockquote>🔒 <b>ACCESS & SECURITY:</b>\n"
         "• <b>One-Time Access:</b> Invite links are personal and bound to your Telegram account.\n"
@@ -4140,7 +4126,8 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             "• /stats — Full sales & revenue dashboard\n"
             "• /users — View recent registered users\n"
             "• /payments — View channel payments\n"
-            "• /check &lt;id&gt; — Inspect payment or QR ID live\n"
+            "• /wallet — View Stars wallet balance & recent Star transactions\n"
+            "• /check &lt;id&gt; — Inspect Star payment or order ID live\n"
             "• /grantaccess — Grant free access to user\n"
             "• /broadcast — Send message to all bot users\n"
             "• /ban / /unban — Manage user blacklist</blockquote>"
@@ -4189,11 +4176,14 @@ async def cb_view_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
 
     desc = channel["description"] or "🌟 Exclusive VIP Access • Daily Premium Content, Media & Updates 🚀"
     if channel["price_inr"] <= 0:
-        status_line = "🎁 <b>Access Fee:</b> <b>100% Free Channel (₹0)</b>"
+        status_line = "🎁 <b>Access Fee:</b> <b>100% Free Channel (0 Stars)</b>"
         action_btn = InlineKeyboardButton("🎁 Claim Free Instant Access 🚀", callback_data=f"buy:{channel_id}")
     else:
-        status_line = f"💰 <b>Access Fee:</b> <b>₹{channel['price_inr']:.0f}</b> <i>(One-time payment)</i>"
-        action_btn = InlineKeyboardButton(f"💳 Pay ₹{channel['price_inr']:.0f} via UPI QR 🚀", callback_data=f"buy:{channel_id}")
+        status_line = f"⭐ <b>Access Fee:</b> <b>{format_stars(channel['price_inr'])}</b> <i>(One-time payment)</i>"
+        action_btn = InlineKeyboardButton(
+            f"⭐ Pay {format_stars(channel['price_inr'], with_emoji=False)} Now 🚀",
+            callback_data=f"buy:{channel_id}",
+        )
 
     text = (
         f"<blockquote><b>👑 {channel['name']}</b></blockquote>\n"
@@ -4269,11 +4259,11 @@ async def cb_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         await send_protected_channel_link(ctx.bot, user_id, channel)
         return
 
-    # Send ONLY the QR code with short message and delete the menu message once QR arrives
+    # Send Telegram Stars checkout card and delete the previous menu message once sent
     chat_id = query.message.chat_id if query.message else user_id
     delete_msg_id = query.message.message_id if query.message else None
     asyncio.create_task(
-        _background_send_qr(
+        _background_send_stars_invoice(
             bot=ctx.bot,
             user_id=user_id,
             chat_id=chat_id,
@@ -4285,8 +4275,8 @@ async def cb_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
-async def cb_verify_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Prompt user to enter their Razorpay Payment ID."""
+async def cb_verify_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """Prompt user to enter their Telegram Star Charge ID or Order Ref ID."""
     query = update.callback_query
     await query.answer()
     parts = query.data.split(":")
@@ -4297,10 +4287,9 @@ async def cb_verify_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
     ctx.user_data["verify_order_id"] = order_id
 
     await query.message.reply_text(
-        "🔍 <b>Manual Payment Verification</b>\n\n"
-        "Please send your <b>Payment Transaction ID</b>.\n"
-        "You can find it in the UPI payment confirmation SMS or app history.\n"
-        "It looks like: <code>pay_XXXXXXXXXXXXXXXX</code>\n\n"
+        "🔍 <b>Manual Telegram Stars Verification</b>\n\n"
+        "Please send your <b>Telegram Star Charge ID</b> or <b>Order Ref ID</b>.\n"
+        "You can find your receipt in Telegram Settings → My Stars.\n\n"
         "Type /cancel to abort.",
         parse_mode=ParseMode.HTML,
     )
@@ -4308,8 +4297,8 @@ async def cb_verify_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def handle_verify_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Receive payment ID, verify and grant access."""
-    payment_id = update.message.text.strip()
+    """Receive Star Charge ID or Order Ref, verify against wallet ledger, and grant access."""
+    ref_input = update.message.text.strip()
     user_id = update.effective_user.id
     channel_id = ctx.user_data.get("verify_channel_id")
     order_id = ctx.user_data.get("verify_order_id")
@@ -4318,49 +4307,49 @@ async def handle_verify_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> in
         await update.message.reply_text("❌ Session expired. Please start from /menu.")
         return ConversationHandler.END
 
-    if not payment_id.startswith("pay_"):
-        await update.message.reply_text(
-            "⚠️ That doesn't look like a valid Transaction ID.\n"
-            "It should start with <code>pay_</code>. Please try again.",
-            parse_mode=ParseMode.HTML,
-        )
-        return VERIFY_ID
-
-    await update.message.reply_text("⏳ Verifying your payment…")
+    await update.message.reply_text("⏳ Verifying your Telegram Stars payment…")
 
     try:
-        client = rzp_client()
-        payment_data = await asyncio.to_thread(pay.fetch_payment, client, payment_id)
-        rzp_order_id = payment_data.get("order_id", "")
+        wallet = get_stars_wallet()
+        tx = await wallet.find_star_payment(ref_input, full_scan_if_missing=True)
+        if not tx:
+            tx = await wallet.find_star_payment(order_id, full_scan_if_missing=True)
 
-        if rzp_order_id != order_id:
+        if not tx:
             await update.message.reply_text(
-                "❌ Payment ID doesn't match this order. "
-                "Please use the correct Payment ID."
-            )
-            return VERIFY_ID
-
-        status = payment_data.get("status", "")
-        if status not in ("captured", "authorized"):
-            await update.message.reply_text(
-                f"⚠️ Payment status is <b>{status}</b>. "
-                "Only captured/authorized payments are accepted.",
+                "⚠️ No matching Telegram Stars payment found yet.\n"
+                "Please double-check the Charge ID or try again in a few seconds.",
                 parse_mode=ParseMode.HTML,
             )
             return VERIFY_ID
 
-        # Grant access
-        await asyncio.to_thread(db.confirm_payment, DB_PATH, order_id, payment_id)
-        channel = await db_get_channel(channel_id)
+        tx_order_id = tx.get("order_id") or ""
+        tx_uid = tx.get("user_id")
+        if tx_order_id and tx_order_id != order_id:
+            await update.message.reply_text(
+                "❌ That Star payment does not match this order. Please send the correct ID."
+            )
+            return VERIFY_ID
+        if tx_uid and int(tx_uid) != int(user_id):
+            await update.message.reply_text(
+                "❌ That Star payment belongs to a different Telegram account."
+            )
+            return VERIFY_ID
 
-        await send_protected_channel_link(ctx.bot, user_id, channel)
+        await process_successful_payment(
+            ctx.bot,
+            order_id,
+            tx.get("charge_id") or ref_input,
+            float(tx.get("amount") or 0) or None,
+            "Telegram Stars (Manual Verify)",
+        )
         ctx.user_data.clear()
         return ConversationHandler.END
 
     except Exception as exc:
-        logger.error("Verification error: %s", exc)
+        logger.error("Stars verification error: %s", exc)
         await update.message.reply_text(
-            "❌ Could not verify payment. Please try again or contact support."
+            "❌ Could not verify payment right now. Please try again or contact support."
         )
         return VERIFY_ID
 
@@ -4528,17 +4517,22 @@ async def ac_get_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return AC_LINK
 
     ctx.user_data["ac_link"] = link
-    await update.message.reply_text("Step 3/3 — Enter the <b>price in ₹ (INR)</b>:", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(
+        "Step 3/3 — Enter the <b>price in ⭐ Telegram Stars</b> (whole number, e.g. <code>15</code>):",
+        parse_mode=ParseMode.HTML,
+    )
     return AC_PRICE
 
 
 async def ac_get_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     try:
-        price = float(update.message.text.strip())
-        if price <= 0:
+        raw = re.sub(r"[⭐₹,\s]|stars?|xtr", "", update.message.text.strip(), flags=re.IGNORECASE)
+        price_val = float(raw)
+        if price_val <= 0:
             raise ValueError
+        price = float(pay.normalize_stars_amount(price_val))
     except ValueError:
-        await update.message.reply_text("⚠️ Please enter a valid positive number for the price.")
+        await update.message.reply_text("⚠️ Please enter a valid positive whole number of Telegram Stars (e.g. <code>15</code>).", parse_mode=ParseMode.HTML)
         return AC_PRICE
     ctx.user_data["ac_price"] = price
 
@@ -4612,13 +4606,13 @@ def _build_edit_channel_card(channel) -> tuple[str, InlineKeyboardMarkup]:
     safe_name = html.escape((channel["name"] or f"Channel #{channel_id}").strip())
     safe_link = html.escape((channel["link"] or "").strip())
     price_val = float(row_get(channel, "price_inr", 0) or 0)
-    price_str = "FREE" if price_val <= 0 else f"₹{price_val:.0f}"
+    price_str = format_stars(price_val)
     buttons = [
-        [InlineKeyboardButton("📛 Name",        callback_data="edit_field:name")],
-        [InlineKeyboardButton("🔗 Link",        callback_data="edit_field:link")],
-        [InlineKeyboardButton("💰 Price (₹)",   callback_data="edit_field:price_inr")],
-        [InlineKeyboardButton("📝 Description", callback_data="edit_field:description")],
-        [InlineKeyboardButton("🛡️ Chat ID",     callback_data="edit_field:chat_id")],
+        [InlineKeyboardButton("📛 Name",             callback_data="edit_field:name")],
+        [InlineKeyboardButton("🔗 Link",             callback_data="edit_field:link")],
+        [InlineKeyboardButton("⭐ Price (Stars)",    callback_data="edit_field:price_inr")],
+        [InlineKeyboardButton("📝 Description",      callback_data="edit_field:description")],
+        [InlineKeyboardButton("🛡️ Chat ID",          callback_data="edit_field:chat_id")],
     ]
     if not channel["is_active"]:
         buttons.append([
@@ -4732,8 +4726,8 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"✅ <b>{safe_ch_name}</b> (<code>#{channel_id}</code>) Activated &amp; Posted to Main Channel!\n\n"
                 f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
                 f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                f"• <b>Previous Buyers:</b> Kept! (They directly receive the channel link — no QR code)\n"
-                f"• <b>New Users:</b> Shown QR code to purchase",
+                f"• <b>Previous Buyers:</b> Kept! (They directly receive the channel link — no Stars payment)\n"
+                f"• <b>New Users:</b> Shown Telegram Stars checkout to purchase",
                 parse_mode=ParseMode.HTML,
             )
             ctx.user_data.clear()
@@ -4746,7 +4740,7 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"📸🎬 <b>Send the Photo or Video</b> to publish this channel's post to the Main Channel "
                 f"(or type <code>skip</code> for a text-only post):\n\n"
                 f"✨ <i>Uses the exact same Channel ID (<code>#{channel_id}</code>), so all previous buyers "
-                f"automatically get the direct channel link without seeing a QR code!</i>",
+                f"automatically get the direct channel link without paying again!</i>",
                 parse_mode=ParseMode.HTML,
             )
             return EC_VALUE
@@ -4762,7 +4756,7 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     labels = {
         "name": "new name",
         "link": "new invite link (will also reactivate & repost if inactive)",
-        "price_inr": "new price in ₹",
+        "price_inr": "new price in ⭐ Telegram Stars (whole number, or 0 for FREE)",
         "description": "new description",
         "chat_id": "Channel Chat ID (e.g. -1001234567890 or type 'none' to remove)",
     }
@@ -4815,8 +4809,8 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"🎉 <b>Post Published to Main Channel!</b>\n\n"
                 f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
                 f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                f"• <b>Previous Buyers:</b> Kept! (Direct link sent — no QR code)\n"
-                f"• <b>New Users:</b> Shown QR code to purchase",
+                f"• <b>Previous Buyers:</b> Kept! (Direct link sent — no Stars payment)\n"
+                f"• <b>New Users:</b> Shown Telegram Stars checkout to purchase",
                 parse_mode=ParseMode.HTML,
             )
         else:
@@ -4831,9 +4825,13 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     if field == "price_inr":
         try:
-            value = float(value)
+            clean_val = re.sub(r"[⭐₹,\s]|stars?|xtr", "", value, flags=re.IGNORECASE)
+            parsed = float(clean_val)
+            if parsed < 0:
+                raise ValueError
+            value = 0.0 if parsed == 0 else float(pay.normalize_stars_amount(parsed))
         except ValueError:
-            await update.message.reply_text("⚠️ Enter a valid number.")
+            await update.message.reply_text("⚠️ Enter a valid whole number of Stars (or 0 for FREE).")
             return EC_VALUE
     elif field == "chat_id":
         if value.lower() in ("none", "clear", "skip"):
@@ -4855,7 +4853,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                     f"✅ <b>Link updated, channel reactivated, and post re-published to Main Channel!</b>\n\n"
                     f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
                     f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                    f"• <b>Previous Buyers:</b> Kept! (No QR code shown to existing buyers)",
+                    f"• <b>Previous Buyers:</b> Kept! (No Stars payment shown to existing buyers)",
                     parse_mode=ParseMode.HTML,
                 )
                 return ConversationHandler.END
@@ -4920,7 +4918,7 @@ async def cmd_reactivate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
             st_tag = "🔴" if not is_act else "⚠️"
             buttons.append([
                 InlineKeyboardButton(
-                    f"{st_tag} {img_tag} Reactivate & Repost: {c['name']} (₹{c['price_inr']:.0f})",
+                    f"{st_tag} {img_tag} Reactivate & Repost: {c['name']} ({format_stars(c['price_inr'])})",
                     callback_data=f"reactivate_ch:{c['id']}",
                 )
             ])
@@ -4929,7 +4927,7 @@ async def cmd_reactivate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         img_tag = "🖼️" if has_img else "📝"
         buttons.append([
             InlineKeyboardButton(
-                f"✅ {img_tag} Repost Again: {c['name']} (₹{c['price_inr']:.0f})",
+                f"✅ {img_tag} Repost Again: {c['name']} ({format_stars(c['price_inr'])})",
                 callback_data=f"reactivate_ch:{c['id']}",
             )
         ])
@@ -4937,8 +4935,8 @@ async def cmd_reactivate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(
         "🔄 <b>Reactivate & Repost Channels to Main Channel</b>\n\n"
         "• Tap any channel below to <b>reactivate it and re-send its post (with original image & price)</b> to the Main Channel.\n"
-        "• <b>Previous Buyers Protected:</b> Users who already bought that channel will <b>directly receive the channel link</b> (no QR code).\n"
-        "• <b>New Users:</b> Will receive a QR code to purchase.\n\n"
+        "• <b>Previous Buyers Protected:</b> Users who already bought that channel will <b>directly receive the channel link</b> (no Stars payment).\n"
+        "• <b>New Users:</b> Will receive a Telegram Stars checkout button to purchase.\n\n"
         f"📊 <b>Channels missing a Main Channel post:</b> <code>{len(needs_repost)}</code>",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
@@ -4993,7 +4991,7 @@ async def cb_reactivate_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         if need_media:
             summary.append("\n<b>Needs Image / Attention:</b>\n" + "\n".join(need_media))
         summary.append(
-            "\n\n✅ <i>All previous buyers retain their access and will directly get the link without seeing a QR code!</i>"
+            "\n\n✅ <i>All previous buyers retain their access and will directly get the link without paying again!</i>"
         )
         await query.edit_message_text("\n".join(summary), parse_mode=ParseMode.HTML)
         return
@@ -5034,8 +5032,8 @@ async def cb_reactivate_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             f"• <b>Channel ID:</b> <code>#{channel_id}</code>\n"
             f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
             f"• <b>/menu Status:</b> 🟢 Active\n"
-            f"• <b>Previous Buyers:</b> Protected! (They directly get the channel link — no QR code)\n"
-            f"• <b>New Users:</b> Shown QR code to purchase"
+            f"• <b>Previous Buyers:</b> Protected! (They directly get the channel link — no Stars payment)\n"
+            f"• <b>New Users:</b> Shown Telegram Stars checkout to purchase"
         )
         result_markup = None
     elif info == "NEED_MEDIA":
@@ -5176,7 +5174,7 @@ async def cmd_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         cid_info = f"<code>{c['chat_id']}</code> (Join-Request Protected 🛡️)" if has_cid else "Not set (Static link)"
         entry = (
             f"\n<b>[{c['id']}] {html.escape(c['name'] or '')}</b> — {status}\n"
-            f"   💰 ₹{c['price_inr']:.0f} | 📅 {c['created_at'][:10]}\n"
+            f"   {format_stars(c['price_inr'])} | 📅 {c['created_at'][:10]}\n"
             f"   🛡️ Chat ID: {cid_info}\n"
             f"   🔗 {html.escape(c['link'] or '')}\n"
         )
@@ -5279,6 +5277,19 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     stats = await asyncio.to_thread(db.get_stats, DB_PATH)
 
+    wallet_line = ""
+    try:
+        wallet = get_stars_wallet()
+        if wallet.configured:
+            bal = await asyncio.wait_for(wallet.get_my_star_balance(), timeout=4.0)
+            if bal is not None:
+                wallet_line = (
+                    f"🏦 Stars Wallet (@{html.escape(wallet.username)}): "
+                    f"<b>{format_stars(bal['amount'], free_label='⭐ 0 Stars')}</b>\n"
+                )
+    except Exception as exc:
+        logger.debug("Could not fetch live Stars wallet balance for /stats: %s", exc)
+
     summary_text = (
         "<blockquote><b>📊 Bot Statistics</b></blockquote>\n"
         "<blockquote>"
@@ -5287,7 +5298,8 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"📌 Total Channels:   <b>{stats['total_channels']}</b>\n"
         f"🟢 Active Channels:  <b>{stats['active_channels']}</b></blockquote>\n"
         "<blockquote>"
-        f"💰 Total Revenue:    <b>₹{stats['total_revenue']:.2f}</b>\n"
+        f"⭐ Total Revenue:    <b>{format_stars(stats['total_revenue'], free_label='⭐ 0 Stars')}</b>\n"
+        f"{wallet_line}"
         f"✅ Paid Txns:        <b>{stats['total_paid_txns']}</b>\n"
         f"⏳ Pending Payments: <b>{stats['pending_payments']}</b></blockquote>"
     )
@@ -5312,7 +5324,7 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         safe_name = html.escape(str(ch.get("name") or f"Channel #{cid}"))
         entry_lines.append(
             f"\u200e{dot} {id_tag}<b>\u2066{safe_name}\u2069\u200e</b> — "
-            f"{int(ch['sales'])} sales | <b>₹{float(ch['revenue']):.0f}</b>"
+            f"{int(ch['sales'])} sales | <b>{format_stars(ch['revenue'], free_label='⭐ 0 Stars')}</b>"
         )
     if zero_sales_count > 0:
         entry_lines.append(f"\n<i>ℹ️ +{zero_sales_count} other channel(s) with 0 sales</i>")
@@ -5384,19 +5396,84 @@ async def cmd_payments(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(f"No paid transactions for channel {channel_id}.")
         return
 
-    lines = [f"💳 <b>Payments for {channel['name'] if channel else channel_id}</b>\n"]
+    lines = [f"⭐ <b>Star Payments for {html.escape(channel['name']) if channel else channel_id}</b>\n"]
     for r in rows:
         uname = format_user_display(r["username"], fallback=r["first_name"] or "—")
         lines.append(
-            f"• <code>{r['user_id']}</code> ({uname})\n"
-            f"  ₹{r['amount_inr']:.0f} | {r['paid_at'][:10] if r['paid_at'] else 'N/A'}\n"
-            f"  <code>{r['razorpay_payment_id']}</code>"
+            f"• <code>{r['user_id']}</code> ({html.escape(uname)})\n"
+            f"  {format_stars(r['amount_inr'], free_label='⭐ 0 Stars')} | {r['paid_at'][:10] if r['paid_at'] else 'N/A'}\n"
+            f"  <code>{html.escape(str(r['razorpay_payment_id'] or 'N/A'))}</code>"
         )
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
+async def cmd_wallet(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command: inspect the Telegram Stars Wallet Bot balance & recent incoming Star payments."""
+    if not is_admin(update.effective_user.id):
+        return
+
+    wallet = get_stars_wallet()
+    if not wallet.configured:
+        await update.message.reply_text(
+            "❌ <code>STARS_WALLET_BOT_TOKEN</code> is not configured in <code>.env</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    try:
+        me_task = wallet.get_me()
+        bal_task = wallet.get_my_star_balance()
+        tx_task = wallet.get_recent_incoming_transactions(tail_window=100)
+        me, bal, recent_txs = await asyncio.gather(me_task, bal_task, tx_task, return_exceptions=True)
+
+        wallet_uname = (
+            me.get("username", wallet.username)
+            if isinstance(me, dict)
+            else (wallet.username or STARS_WALLET_BOT_USERNAME)
+        )
+        wallet_id = me.get("id", wallet.bot_id) if isinstance(me, dict) else wallet.bot_id
+
+        if isinstance(bal, dict):
+            bal_str = format_stars(bal.get("amount", 0), free_label="⭐ 0 Stars")
+        else:
+            bal_str = "Unavailable"
+
+        lines = [
+            f"<blockquote><b>🏦 Telegram Stars Wallet (@{html.escape(str(wallet_uname))})</b></blockquote>",
+            "<blockquote>"
+            f"🤖 <b>Wallet Bot:</b> @{html.escape(str(wallet_uname))} (<code>{wallet_id}</code>)\n"
+            f"⭐ <b>Live Balance:</b> <b>{bal_str}</b>\n"
+            f"🔗 <b>Mode:</b> {'Dedicated Wallet Bot ✅' if is_dedicated_stars_wallet() else 'Main Bot Fallback ⚠️'}</blockquote>",
+        ]
+
+        if isinstance(recent_txs, list) and recent_txs:
+            lines.append("<blockquote><b>💫 Recent Incoming Star Payments (Last 10):</b>")
+            for tx in recent_txs[:10]:
+                ts = (
+                    datetime.fromtimestamp(tx["date"]).strftime("%Y-%m-%d %H:%M")
+                    if tx.get("date")
+                    else "N/A"
+                )
+                uname = f"@{tx['username']}" if tx.get("username") else (tx.get("first_name") or str(tx.get("user_id") or ""))
+                lines.append(
+                    f"• <b>{format_stars(tx['amount'])}</b> — {html.escape(uname)} ({ts})\n"
+                    f"  Order: <code>{html.escape(tx.get('order_id') or 'N/A')}</code> | ID: <code>{html.escape(tx.get('charge_id') or 'N/A')}</code>"
+                )
+            lines[-1] += "</blockquote>"
+        else:
+            lines.append("<blockquote><i>No incoming Star transactions recorded on this wallet yet.</i></blockquote>")
+
+        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    except Exception as exc:
+        logger.error("Error in cmd_wallet: %s", exc)
+        await update.message.reply_text(
+            f"❌ Could not query Stars wallet: <code>{html.escape(str(exc))}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
 async def cmd_check_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin command: diagnose and check status of any payment ID (qr_..., pay_..., order_...)."""
+    """Admin command: diagnose and check status of any Telegram Stars Order Ref or Charge ID."""
     if not is_admin(update.effective_user.id):
         return
 
@@ -5404,11 +5481,11 @@ async def cmd_check_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
     if not args:
         await reply_or_send_text(
             update, ctx,
-            "🔍 <b>Payment Diagnosis / Lookup</b>\n\n"
-            "Usage: <code>/check &lt;Payment_Ref_or_ID&gt;</code>\n\n"
+            "🔍 <b>Telegram Stars Payment Diagnosis / Lookup</b>\n\n"
+            "Usage: <code>/check &lt;Order_Ref_or_Star_Charge_ID&gt;</code>\n\n"
             "Examples:\n"
-            "• <code>/check qr_Ttct07Uuxyl8HS</code>\n"
-            "• <code>/check pay_XXXXXXXXXXXXXX</code>",
+            "• <code>/check st_135_1795324000_a1b2c3</code>\n"
+            "• <code>/check stxXXXXXXXXXXXXXXXX</code>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -5416,97 +5493,90 @@ async def cmd_check_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> N
     ref_id = args[0].strip()
     payment = await asyncio.to_thread(db.find_payment, DB_PATH, ref_id)
 
-    live_status = "Unknown"
+    live_status = "Unpaid (No matching Stars transaction found)"
     live_amount = None
     live_pay_id = None
     live_method = None
     paid_timestamp = None
+    live_paid = False
 
-    client = rzp_client()
+    wallet = get_stars_wallet()
     try:
-        if ref_id.startswith("qr_"):
-            qr_payments = await asyncio.to_thread(pay.fetch_qr_payments, client, ref_id)
-            if qr_payments:
-                for item in qr_payments:
-                    live_status = item.get("status", "unknown")
-                    live_amount = (item.get("amount") or 0) / 100.0
-                    live_pay_id = item.get("id")
-                    live_method = item.get("method")
-                    created_at = item.get("created_at")
-                    if created_at:
-                        paid_timestamp = datetime.fromtimestamp(created_at).strftime("%Y-%m-%d %H:%M:%S")
-                    if live_status in ("captured", "authorized"):
-                        break
-            else:
-                live_status = "Unpaid (No payment detected on gateway)"
-        elif ref_id.startswith("pay_"):
-            p_data = await asyncio.to_thread(pay.fetch_payment, client, ref_id)
-            live_status = p_data.get("status", "unknown")
-            live_amount = (p_data.get("amount") or 0) / 100.0
-            live_pay_id = p_data.get("id")
-            live_method = p_data.get("method")
-            created_at = p_data.get("created_at")
-            if created_at:
-                paid_timestamp = datetime.fromtimestamp(created_at).strftime("%Y-%m-%d %H:%M:%S")
-        else:
-            o_data = await asyncio.to_thread(pay.fetch_order, client, ref_id)
-            live_status = o_data.get("status", "unknown")
-            live_amount = (o_data.get("amount_paid") or o_data.get("amount") or 0) / 100.0
-            o_payments = await asyncio.to_thread(pay.fetch_order_payments, client, ref_id)
-            if o_payments:
-                live_pay_id = o_payments[0].get("id")
-                live_method = o_payments[0].get("method")
+        search_keys = [ref_id]
+        if payment and payment["razorpay_order_id"] and payment["razorpay_order_id"] not in search_keys:
+            search_keys.append(payment["razorpay_order_id"])
+
+        matched_tx = None
+        for key in search_keys:
+            matched_tx = await wallet.find_star_payment(key, full_scan_if_missing=True)
+            if matched_tx:
+                break
+
+        if matched_tx:
+            live_paid = True
+            live_status = "PAID (Confirmed in Telegram Stars Wallet)"
+            live_amount = float(matched_tx.get("amount") or 0)
+            live_pay_id = matched_tx.get("charge_id")
+            live_method = f"Telegram Stars (@{wallet.username})"
+            if matched_tx.get("date"):
+                paid_timestamp = datetime.fromtimestamp(matched_tx["date"]).strftime("%Y-%m-%d %H:%M:%S")
+            if not payment and matched_tx.get("order_id"):
+                payment = await asyncio.to_thread(db.find_payment, DB_PATH, matched_tx["order_id"])
     except Exception as exc:
-        logger.warning("Error fetching live payment for %s: %s", ref_id, exc)
-        live_status = f"Gateway error: {exc}"
+        logger.warning("Error fetching live Stars payment for %s: %s", ref_id, exc)
+        live_status = f"Stars API error: {exc}"
 
     user_str = "Not linked"
     channel_str = "Unknown"
     db_status = "Not in database"
-    price_str = f"₹{live_amount:.0f}" if live_amount else "N/A"
+    price_str = format_stars(live_amount, free_label="N/A") if live_amount else "N/A"
 
     if payment:
         uid = payment["user_id"]
         user = db.get_user(DB_PATH, uid)
         uname = format_user_display(user['username'], fallback="None") if user else "None"
         name = f"{user['first_name']} {user['last_name']}".strip() if user else ""
-        user_str = f"<code>{uid}</code> ({uname} - {name})"
+        user_str = f"<code>{uid}</code> ({html.escape(uname)} - {html.escape(name)})"
         channel = db.get_channel(DB_PATH, payment["channel_id"])
-        channel_str = channel["name"] if channel else f"Channel #{payment['channel_id']}"
+        channel_str = (
+            f"{html.escape(channel['name'])} (<code>#{payment['channel_id']}</code>)"
+            if channel
+            else f"Channel #{payment['channel_id']}"
+        )
         db_status = payment["status"].upper()
-        price_str = f"₹{payment['amount_inr']:.0f}"
+        price_str = format_stars(payment["amount_inr"], free_label="⭐ 0 Stars")
 
-        # If live gateway shows captured but DB was pending, auto-process it!
-        if payment["status"] != "paid" and live_status in ("captured", "authorized"):
+        # If live Telegram Stars ledger shows paid but DB was pending, auto-approve & deliver!
+        if payment["status"] != "paid" and live_paid:
             await process_successful_payment(
                 ctx.bot,
                 payment["razorpay_order_id"],
-                live_pay_id or f"auto_{ref_id}",
-                payment["amount_inr"],
-                live_method or "UPI QR",
+                live_pay_id or f"star_{ref_id}",
+                live_amount if live_amount else payment["amount_inr"],
+                live_method or "Telegram Stars",
             )
             db_status = "PAID (Auto-Approved & Delivered!)"
 
-    status_icon = "✅" if (db_status.startswith("PAID") or live_status in ("captured", "authorized", "paid")) else "⏳"
+    status_icon = "✅" if (db_status.startswith("PAID") or live_paid) else "⏳"
 
     lines = [
-        f"{status_icon} <b>Payment Diagnosis Report</b>\n",
-        f"🧾 <b>Payment Ref ID:</b> <code>{ref_id}</code>",
+        f"{status_icon} <b>Telegram Stars Payment Diagnosis</b>\n",
+        f"🧾 <b>Order / Ref ID:</b> <code>{html.escape(ref_id)}</code>",
         f"👤 <b>User:</b> {user_str}",
         f"🏆 <b>Channel:</b> {channel_str}",
-        f"💰 <b>Amount:</b> {price_str}",
-        f"💾 <b>Database Status:</b> <code>{db_status}</code>",
-        f"🌐 <b>Live Gateway Status:</b> <b>{live_status}</b>",
+        f"⭐ <b>Amount:</b> {price_str}",
+        f"💾 <b>Database Status:</b> <code>{html.escape(db_status)}</code>",
+        f"🌐 <b>Live Stars Wallet Status:</b> <b>{html.escape(live_status)}</b>",
     ]
     if live_pay_id:
-        lines.append(f"💳 <b>Transaction ID:</b> <code>{live_pay_id}</code>")
+        lines.append(f"💫 <b>Star Charge ID:</b> <code>{html.escape(live_pay_id)}</code>")
     if live_method:
-        lines.append(f"📲 <b>Method:</b> {live_method}")
+        lines.append(f"📲 <b>Method:</b> {html.escape(live_method)}")
     if paid_timestamp:
         lines.append(f"⏱️ <b>Paid At:</b> {paid_timestamp}")
 
     buttons = []
-    if payment and payment["status"] != "paid":
+    if payment and payment["status"] != "paid" and not live_paid:
         buttons.append([
             InlineKeyboardButton("🚀 Force Approve & Deliver Link", callback_data=f"adm_force_pay:{payment['razorpay_order_id']}")
         ])
@@ -5615,7 +5685,7 @@ async def cmd_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text(
         "📢 <b>Create Channel Broadcast Post</b>\n\n"
         "This wizard publishes an announcement to your <b>Main Channel</b> with an inline 'Get Instant Access' button.\n"
-        "Subscribers tap the button, pay via UPI QR, and get instant access!\n\n"
+        "Subscribers tap the button, pay via ⭐ Telegram Stars, and get instant access!\n\n"
         "📸🎬 <b>Step 1/4:</b> Send a <b>Photo or Video</b> for the post.\n"
         "(Or type <code>skip</code> if you want a text-only announcement.)\n\n"
         "✨ <i>Post description and emojis will be generated automatically — no description needed!</i>\n"
@@ -5824,12 +5894,12 @@ async def cb_post_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
         return await prompt_post_target(update, ctx)
 
     await query.edit_message_text(
-        f"Selected Channel: <b>{channel['name']}</b>\n\n"
-        f"💰 <b>Step 3/4: Post Pricing</b>\n\n"
-        f"Channel default: <b>₹{channel['price_inr']:.0f}</b>\n"
-        f"Enter the <b>Selling Price</b> and optional <b>Cross-mark Price</b>:\n"
-        f"• Example: <code>1 2</code> (Sells for ₹1, crossed-out ₹2)\n"
-        f"• Or single price: <code>{channel['price_inr']:.0f}</code>\n"
+        f"Selected Channel: <b>{html.escape(channel['name'])}</b>\n\n"
+        f"⭐ <b>Step 3/4: Post Pricing (Telegram Stars)</b>\n\n"
+        f"Channel default: <b>{format_stars(channel['price_inr'])}</b>\n"
+        f"Enter the <b>Selling Price (Stars)</b> and optional <b>Cross-mark Price</b>:\n"
+        f"• Example: <code>15 30</code> (Sells for ⭐ 15 Stars, crossed-out ⭐ 30 Stars)\n"
+        f"• Or single price: <code>{pay.normalize_stars_amount(channel['price_inr']) or 15}</code>\n"
         f"• Type <code>skip</code> to use default price:",
         parse_mode=ParseMode.HTML,
     )
@@ -5929,11 +5999,11 @@ async def post_get_channel_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         return await prompt_post_target(update, ctx)
 
     await update.message.reply_text(
-        f"✅ Private link saved as <b>{channel_name}</b>!\n\n"
-        f"💰 <b>Step 3/4: Post Pricing</b>\n\n"
-        f"Enter the <b>Selling Price</b> and optional <b>Cross-mark Price</b>:\n"
-        f"• Example: <code>1 2</code> (Sells for ₹1, crossed-out ₹2)\n"
-        f"• Or enter a single price: <code>499</code>",
+        f"✅ Private link saved as <b>{html.escape(channel_name)}</b>!\n\n"
+        f"⭐ <b>Step 3/4: Post Pricing (Telegram Stars)</b>\n\n"
+        f"Enter the <b>Selling Price (Stars)</b> and optional <b>Cross-mark Price</b>:\n"
+        f"• Example: <code>15 30</code> (Sells for ⭐ 15 Stars, crossed-out ⭐ 30 Stars)\n"
+        f"• Or enter a single price: <code>25</code>",
         parse_mode=ParseMode.HTML,
     )
     return POST_PRICE
@@ -5993,14 +6063,14 @@ async def post_get_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return await prompt_post_target(update, ctx)
 
     if len(numbers) >= 2:
-        # Both selling price and cross price entered together (e.g. "1 2" or "499 999")
+        # Both selling price and cross price entered together (e.g. "15 30")
         try:
-            price = float(numbers[0])
-            cross_price = float(numbers[1])
+            price = float(pay.normalize_stars_amount(float(numbers[0])))
+            cross_price = float(pay.normalize_stars_amount(float(numbers[1])))
             if price <= 0 or cross_price <= 0:
                 raise ValueError
         except ValueError:
-            await update.message.reply_text("⚠️ Please enter valid positive numbers for price.")
+            await update.message.reply_text("⚠️ Please enter valid positive whole numbers of Stars.")
             return POST_PRICE
 
         ctx.user_data["post_price"] = price
@@ -6014,11 +6084,11 @@ async def post_get_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     elif len(numbers) == 1:
         try:
-            price = float(numbers[0])
+            price = float(pay.normalize_stars_amount(float(numbers[0])))
             if price <= 0:
                 raise ValueError
         except ValueError:
-            await update.message.reply_text("⚠️ Please enter a valid positive number for price.")
+            await update.message.reply_text("⚠️ Please enter a valid positive whole number of Stars.")
             return POST_PRICE
 
         ctx.user_data["post_price"] = price
@@ -6027,9 +6097,9 @@ async def post_get_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             db.update_channel(DB_PATH, channel_id, price_inr=price)
 
         await update.message.reply_text(
-            f"💰 Selling Price set to: <b>₹{price:.0f}</b>\n\n"
-            "✂️ <b>Cross-mark (Strikethrough / Original) Price:</b>\n"
-            "Enter the original price to display with a cross-mark (e.g. <code>2</code> or <code>999</code>):\n\n"
+            f"⭐ Selling Price set to: <b>{format_stars(price)}</b>\n\n"
+            "✂️ <b>Cross-mark (Strikethrough / Original) Price in Stars:</b>\n"
+            "Enter the original Star price to display with a cross-mark (e.g. <code>30</code> or <code>50</code>):\n\n"
             "<i>Send <code>skip</code> or <code>/skip</code> if you don't want any crossed-out price.</i>",
             parse_mode=ParseMode.HTML,
         )
@@ -6037,7 +6107,7 @@ async def post_get_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     else:
         await update.message.reply_text(
-            "⚠️ Please enter a valid price (e.g. <code>1 2</code> or <code>499</code>).",
+            "⚠️ Please enter a valid Star price (e.g. <code>15 30</code> or <code>25</code>).",
             parse_mode=ParseMode.HTML,
         )
         return POST_PRICE
@@ -6050,13 +6120,13 @@ async def post_get_cross_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
         ctx.user_data["post_cross_price"] = None
     else:
         try:
-            clean = text.replace("₹", "").replace(",", "").strip()
-            cross_price = float(clean)
+            clean = re.sub(r"[⭐₹,\s]|stars?|xtr", "", text, flags=re.IGNORECASE)
+            cross_price = float(pay.normalize_stars_amount(float(clean)))
             if cross_price <= 0:
                 raise ValueError
             ctx.user_data["post_cross_price"] = cross_price
         except ValueError:
-            await update.message.reply_text("⚠️ Enter a valid number for cross-mark price (e.g. <code>2</code>), or send /skip:", parse_mode=ParseMode.HTML)
+            await update.message.reply_text("⚠️ Enter a valid whole number of Stars for cross-mark price (e.g. <code>30</code>), or send /skip:", parse_mode=ParseMode.HTML)
             return POST_CROSS_PRICE
 
     return await prompt_post_target(update, ctx)
@@ -6119,7 +6189,7 @@ async def render_post_preview(message, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             )
         else:
             header_block = f"<blockquote><b>🎁 EXCLUSIVE FREE VIP CHANNEL ACCESS 🎁</b></blockquote>\n"
-        price_line = "💰 <b>Access Fee:</b> <b>FREE (₹0) 🎁</b>\n"
+        price_line = "⭐ <b>Access Fee:</b> <b>FREE (0 Stars) 🎁</b>\n"
         payment_mode_line = "⚡ <b>Instant Access:</b> Zero Payment • 100% Free Join"
         action_line = "👇 <b>Tap the button below to join for free:</b>"
 
@@ -6139,14 +6209,20 @@ async def render_post_preview(message, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
         cross_price = ctx.user_data.get("post_cross_price")
         if cross_price and cross_price > 0:
-            price_line = f"💰 <b>Access Fee:</b> <b>₹{price:.0f}</b> <s>₹{cross_price:.0f}</s> <i>(Limited Time Offer)</i>\n"
+            price_line = (
+                f"⭐ <b>Access Fee:</b> <b>{format_stars(price)}</b> "
+                f"<s>{format_stars(cross_price)}</s> <i>(Limited Time Offer)</i>\n"
+            )
         else:
-            price_line = f"💰 <b>Access Fee:</b> <b>₹{price:.0f}</b> <i>(Limited Time Offer)</i>\n"
-        payment_mode_line = "📲 <b>Payment Mode:</b> Any UPI App (PhonePe, GPay, Paytm, BHIM)"
+            price_line = f"⭐ <b>Access Fee:</b> <b>{format_stars(price)}</b> <i>(Limited Time Offer)</i>\n"
+        payment_mode_line = "⭐ <b>Payment Mode:</b> Telegram Stars (Instant 1-Tap Checkout)"
         action_line = "👇 <b>Tap the button below to unlock instant VIP access:</b>"
 
         preview_kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"⚡ Unlock Instant Access — ₹{price:.0f} 🔓", url=f"https://t.me/{bot_username}?start=preview")]
+            [InlineKeyboardButton(
+                f"⭐ Unlock Instant Access — {format_stars(price, with_emoji=False)} 🔓",
+                url=f"https://t.me/{bot_username}?start=preview",
+            )]
         ])
 
     preview_caption = (
@@ -6295,7 +6371,7 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
     else:
         channel_keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(
-                f"⚡ Unlock Instant Access — ₹{price:.0f} 🔓",
+                f"⭐ Unlock Instant Access — {format_stars(price, with_emoji=False)} 🔓",
                 url=f"https://t.me/{bot_username}?start=buy_{post_id}"
             )]
         ])
@@ -6351,7 +6427,7 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
 
         db.update_post_msg_id(DB_PATH, post_id, msg.message_id)
 
-        price_display = "FREE (₹0) 🎁" if is_free else f"₹{price:.0f}"
+        price_display = "FREE (0 Stars) 🎁" if is_free else format_stars(price)
         button_link_info = f"Direct Channel Link ({channel['link']})" if (is_free and link_mode == "direct") else f"https://t.me/{bot_username}?start={'free' if is_free else 'buy'}_{post_id}"
 
         safe_pub_ch_name = html.escape(str(channel["name"] if channel else f"Channel #{channel_id}"))
@@ -6408,7 +6484,7 @@ async def cmd_posts(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         safe_p_name = html.escape(str(p["channel_name"] or f"Channel #{p['channel_id']}"))
         lines.append(
             f"<b>[Post #{p['id']}] {safe_p_name}</b> (<code>#{p['channel_id']}</code>)\n"
-            f"  💰 Price: ₹{p['price_inr']:.0f} | 📢 Target: <code>{html.escape(str(p['target_channel'] or ''))}</code>\n"
+            f"  ⭐ Price: {format_stars(p['price_inr'])} | 📢 Target: <code>{html.escape(str(p['target_channel'] or ''))}</code>\n"
             f"  📅 {p['created_at'][:16]} | 🔢 Msg ID: {p['channel_msg_id'] or 'N/A'}\n"
         )
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
@@ -6645,22 +6721,33 @@ async def backfill_channels_metadata_worker(bot, live_active_channels: Optional[
 
 
 async def post_init(app: Application) -> None:
-    """Start Webhook server, background poller, and set bot commands."""
-    global BOT_ID, BOT_USERNAME
+    """Start Telegram Stars wallet listener, backup reconciler, and set bot commands."""
+    global BOT_ID, BOT_USERNAME, STARS_WALLET_BOT_USERNAME
     try:
         me = await app.bot.get_me()
         BOT_ID = me.id
         BOT_USERNAME = me.username or BOT_USERNAME
-        logger.info("Bot authenticated: @%s (Bot ID: %s, Webhook Port: %d)", BOT_USERNAME, BOT_ID, WEBHOOK_PORT)
+        logger.info("Main Bot authenticated: @%s (Bot ID: %s)", BOT_USERNAME, BOT_ID)
     except Exception as exc:
         logger.warning("Could not refresh bot profile in post_init: %s", exc)
 
-    # 1. Start Webhook server for Razorpay
-    try:
-        runner = await start_webhook_server(app.bot)
-        app.bot_data["webhook_runner"] = runner
-    except Exception as exc:
-        logger.error("Failed to start webhook server on port %d: %s", WEBHOOK_PORT, exc)
+    # 1. Start Dedicated Telegram Stars Wallet Bot listener (@Stars_wallet1_bot)
+    wallet = get_stars_wallet()
+    if is_dedicated_stars_wallet():
+        stars_wallet_task = asyncio.create_task(stars_wallet_polling_worker(app.bot))
+        app.bot_data["stars_wallet_task"] = stars_wallet_task
+        logger.info("Started dedicated Telegram Stars wallet bot listener (@%s).", STARS_WALLET_BOT_USERNAME)
+    else:
+        try:
+            wme = await wallet.get_me()
+            if wme and wme.get("username"):
+                STARS_WALLET_BOT_USERNAME = str(wme["username"]).lstrip("@")
+        except Exception:
+            pass
+        logger.warning(
+            "STARS_WALLET_BOT_TOKEN not set separately; handling Telegram Stars on main bot @%s.",
+            BOT_USERNAME,
+        )
 
     # 2. Recover deleted post photo_file_ids & prune any expired/dead channels before serving /menu
     live_channels = None
@@ -6673,7 +6760,7 @@ async def post_init(app: Application) -> None:
     except Exception as exc:
         logger.warning("Could not run active channel verification in post_init: %s", exc)
 
-    # 3. Start background auto-poller, channel metadata backfill, and 10-minute link monitor job
+    # 3. Start backup Stars transaction reconciler, channel metadata backfill, and 10-minute link monitor job
     poller_task = asyncio.create_task(poll_pending_payments(app.bot))
     app.bot_data["poller_task"] = poller_task
     backfill_task = asyncio.create_task(backfill_channels_metadata_worker(app.bot, live_channels))
@@ -6704,9 +6791,10 @@ async def post_init(app: Application) -> None:
         BotCommand("grantaccess", "Grant free access to a user"),
         BotCommand("broadcast", "Broadcast a message to all users"),
         BotCommand("stats", "View full statistics"),
+        BotCommand("wallet", "View Telegram Stars wallet balance & recent txns"),
         BotCommand("users", "List recent users"),
         BotCommand("payments", "List payments for a channel"),
-        BotCommand("check", "Check payment status by ID"),
+        BotCommand("check", "Check Stars payment status by Order or Charge ID"),
         BotCommand("mandatory", "View status of mandatory channels"),
         BotCommand("checklinks", "Validate channel links & get working links"),
         BotCommand("newlinks", "Compare links & get links not added in bot yet"),
@@ -6725,19 +6813,20 @@ async def post_init(app: Application) -> None:
 
 
 async def post_shutdown(app: Application) -> None:
-    """Cleanup webhook server and background poller on shutdown."""
-    runner = app.bot_data.get("webhook_runner")
-    if runner:
-        await runner.cleanup()
-        logger.info("Webhook server stopped.")
-    poller_task = app.bot_data.get("poller_task")
-    if poller_task:
-        poller_task.cancel()
-        logger.info("Background poller cancelled.")
-    monitor_task = app.bot_data.get("monitor_task")
-    if monitor_task:
-        monitor_task.cancel()
-        logger.info("Channel link monitor cancelled.")
+    """Cleanup Stars wallet listener, HTTP clients, and background workers on shutdown."""
+    for task_key, label in (
+        ("stars_wallet_task", "Stars wallet listener"),
+        ("poller_task", "Stars backup reconciler"),
+        ("backfill_task", "Metadata backfill worker"),
+        ("monitor_task", "Channel link monitor"),
+    ):
+        task = app.bot_data.get(task_key)
+        if task:
+            task.cancel()
+            logger.info("%s cancelled.", label)
+    if _STARS_WALLET_CLIENT is not None:
+        await _STARS_WALLET_CLIENT.close()
+        logger.info("Stars wallet HTTP client closed.")
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -6914,7 +7003,7 @@ def main() -> None:
         entry_points=[
             CallbackQueryHandler(cb_verify_prompt, pattern=r"^verify_prompt:"),
             CommandHandler("verify", lambda u, c: u.message.reply_text(
-                "Please use the 💳 Buy button from /menu or a channel post to start a payment and verify it."
+                "Please use the ⭐ Pay Stars button from /menu or a channel post — payments are auto-verified instantly, or tap '🔄 I've Paid — Check Status'."
             )),
         ],
         states={
@@ -6977,6 +7066,10 @@ def main() -> None:
     app.add_handler(ChatJoinRequestHandler(handle_chat_join_request))
     app.add_handler(ChatMemberHandler(handle_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
 
+    # Fallback Telegram Stars handlers on main bot (active if STARS_WALLET_BOT_TOKEN is unset)
+    app.add_handler(PreCheckoutQueryHandler(handle_main_bot_pre_checkout))
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, handle_main_bot_successful_payment))
+
     # Basic user commands
     app.add_handler(CommandHandler("start",        cmd_start))
     app.add_handler(CommandHandler("menu",         cmd_menu))
@@ -6997,6 +7090,7 @@ def main() -> None:
     app.add_handler(CommandHandler("delchannel",     cmd_delchannel))
     app.add_handler(CommandHandler("grantaccess",    cmd_grantaccess))
     app.add_handler(CommandHandler("stats",          cmd_stats))
+    app.add_handler(CommandHandler(["wallet", "starsbalance", "stars"], cmd_wallet))
     app.add_handler(CommandHandler("users",          cmd_users))
     app.add_handler(CommandHandler("payments",       cmd_payments))
     app.add_handler(CommandHandler(["check", "checkpayment", "payment"], cmd_check_payment))
