@@ -3056,6 +3056,30 @@ async def cb_recheck_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer(f"❌ Channel #{cid} is STILL DEAD:\n{detail[:140]}", show_alert=True)
 
 
+async def _is_tme_healthy() -> bool:
+    """
+    Verify Telegram's t.me preview endpoint is reachable and not soft-throttling
+    by checking our last known-live invite canary (if any) or https://t.me/telegram.
+    """
+    probes = []
+    if _LAST_CONFIRMED_LIVE_INVITE:
+        probes.append(_LAST_CONFIRMED_LIVE_INVITE)
+    probes.append("https://t.me/telegram")
+
+    for url in probes:
+        try:
+            resp = await _tg_web_get(url)
+            if resp.status_code == 200 and (
+                'class="tgme_page_title"' in resp.text
+                or "tgme_page_extra" in resp.text
+                or "Telegram News" in resp.text
+            ):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def clean_expired_pending_queue_links(
     bot,
     *,
@@ -3063,15 +3087,16 @@ async def clean_expired_pending_queue_links(
 ) -> dict:
     """
     Scan ALL pending links in `link_queue` (status = 'pending') and IMMEDIATELY DELETE
-    any link confirmed expired/banned (double-verified, ignoring transient rate-limit errors).
+    each expired/banned link from the DB as soon as it is confirmed dead (double-verified,
+    skipping transient rate-limit/outage errors via live t.me canary check).
     """
     pending_rows = await asyncio.to_thread(db.get_queue_links, DB_PATH, "pending", 500)
     if not pending_rows:
         return {"checked": 0, "alive": 0, "deleted": [], "transient_skips": 0}
 
-    step_delay = float(os.getenv("CHANNEL_MONITOR_STEP_DELAY_SECONDS", "2.0"))
+    step_delay = float(os.getenv("QUEUE_CLEANER_STEP_DELAY_SECONDS", "0.8"))
     transient_keywords = ("rate limit", "connection error", "busy", "timeout", "timed out", "could not verify", "throttling")
-    dead_confirmed: list[tuple[int, str, str]] = []
+    deleted_items: list[tuple[int, str, str]] = []
     alive_count = 0
     transient_skips = 0
 
@@ -3081,7 +3106,9 @@ async def clean_expired_pending_queue_links(
         qid = int(row["id"])
         link = (row["link"] or "").strip()
         if not link:
-            dead_confirmed.append((qid, "", "Empty link"))
+            if await asyncio.to_thread(db.delete_queue_link, DB_PATH, qid):
+                deleted_items.append((qid, "", "Empty link"))
+                logger.warning("[QUEUE CLEANER] Deleted empty pending queue link #%d immediately.", qid)
             continue
 
         is_alive, detail = await check_channel_link_alive(link, bot=bot)
@@ -3092,11 +3119,11 @@ async def clean_expired_pending_queue_links(
         low_detail = (detail or "").lower()
         if any(w in low_detail for w in transient_keywords):
             transient_skips += 1
-            await asyncio.sleep(15.0)
+            await asyncio.sleep(10.0)
             continue
 
-        # Double-verify after short pause to avoid false deletion
-        await asyncio.sleep(2.0)
+        # Double-verify after brief pause to rule out a momentary glitch
+        await asyncio.sleep(1.5)
         is_alive2, detail2 = await check_channel_link_alive(link, bot=bot)
         if is_alive2:
             alive_count += 1
@@ -3105,34 +3132,27 @@ async def clean_expired_pending_queue_links(
         low_detail2 = (detail2 or "").lower()
         if any(w in low_detail2 for w in transient_keywords):
             transient_skips += 1
-            await asyncio.sleep(15.0)
+            await asyncio.sleep(10.0)
             continue
 
-        dead_confirmed.append((qid, link, detail2 or detail or "Expired or banned"))
+        # Confirm t.me itself is reachable (not a server network outage) before deleting
+        if alive_count == 0 and not await _is_tme_healthy():
+            transient_skips += 1
+            logger.warning(
+                "[QUEUE CLEANER] t.me health canary failed while checking #%d — pausing queue cleanup.",
+                qid,
+            )
+            break
 
-    # Circuit breaker: avoid deleting everything during a server/Telegram outage
-    checked_count = len(pending_rows) - transient_skips
-    mass_failure = (
-        (checked_count >= 4 and len(dead_confirmed) == checked_count)
-        or (checked_count >= 10 and len(dead_confirmed) >= max(8, int(checked_count * 0.7)))
-    )
-    if mass_failure:
-        logger.warning(
-            "[QUEUE CLEANER] %d/%d pending queue links failed simultaneously — skipping deletion (suspected throttle/outage).",
-            len(dead_confirmed), checked_count,
-        )
-        return {"checked": len(pending_rows), "alive": alive_count, "deleted": [], "transient_skips": transient_skips}
-
-    deleted_items: list[tuple[int, str, str]] = []
-    for qid, link, reason in dead_confirmed:
-        # Re-check row is still pending before deleting
+        # Delete from `link_queue` IMMEDIATELY right here (do not wait for the entire batch!)
+        reason = detail2 or detail or "Expired or banned"
         fresh = await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, qid)
         if not fresh or str(fresh["status"]) != "pending":
             continue
         ok_del = await asyncio.to_thread(db.delete_queue_link, DB_PATH, qid)
         if ok_del:
             deleted_items.append((qid, link, reason))
-            logger.warning("[QUEUE CLEANER] Deleted expired pending queue link #%d (%s): %s", qid, link, reason)
+            logger.warning("[QUEUE CLEANER] Deleted expired pending queue link #%d immediately (%s): %s", qid, link, reason)
 
     if deleted_items and notify_admins:
         await _notify_admins_deleted_queue_links(bot, deleted_items)
@@ -3277,25 +3297,22 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
 
             dead_confirmed.append((item, detail2 or detail))
 
-        # Circuit breaker against mass network/throttle outages
+        # Circuit breaker: only skip alerts if ALL checks failed AND t.me health canary itself is unreachable
         checked_count = len(ordered_targets) - transient_skips
-        mass_failure = (
-            (checked_count >= 4 and len(dead_confirmed) == checked_count)
-            or (checked_count >= 10 and len(dead_confirmed) >= max(8, int(checked_count * 0.7)))
-        )
-        if mass_failure:
-            logger.warning(
-                "[10M LINK MONITOR] %d/%d posted channels failed simultaneously — skipping alert (suspected throttle/outage).",
-                len(dead_confirmed), checked_count,
-            )
-            return {
-                "queue_checked": queue_res["checked"],
-                "queue_deleted": len(queue_res["deleted"]),
-                "posted_checked": len(ordered_targets),
-                "posted_alerted": 0,
-                "deleted_items": queue_res["deleted"],
-                "alerted_items": [],
-            }
+        if checked_count >= 4 and alive_count == 0 and len(dead_confirmed) == checked_count:
+            if not await _is_tme_healthy():
+                logger.warning(
+                    "[10M LINK MONITOR] %d/%d posted channels failed AND t.me canary failed — skipping alert (outage).",
+                    len(dead_confirmed), checked_count,
+                )
+                return {
+                    "queue_checked": queue_res["checked"],
+                    "queue_deleted": len(queue_res["deleted"]),
+                    "posted_checked": len(ordered_targets),
+                    "posted_alerted": 0,
+                    "deleted_items": queue_res["deleted"],
+                    "alerted_items": [],
+                }
 
         now = time.time()
         to_notify: list[dict] = []
