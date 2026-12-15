@@ -129,8 +129,8 @@ def init_db(db_path: str) -> None:
         )
     """)
 
-    # Migrate existing channels table if chat_id or media_counts column is missing
-    for ch_col in ("chat_id TEXT", "media_counts TEXT"):
+    # Migrate existing channels table if chat_id, media_counts, or shortener columns are missing
+    for ch_col in ("chat_id TEXT", "media_counts TEXT", "vplink_url TEXT", "arolink_url TEXT"):
         try:
             cur.execute(f"ALTER TABLE channels ADD COLUMN {ch_col}")
         except sqlite3.OperationalError:
@@ -218,6 +218,29 @@ def init_db(db_path: str) -> None:
         )
     """)
 
+    # ── Batch Link Queue (Numbered #1, #2, #3... for Hourly Auto-Posting) ────
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS link_queue (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            link            TEXT NOT NULL,
+            norm_link       TEXT NOT NULL UNIQUE,
+            channel_name    TEXT,
+            videos_count    TEXT,
+            photos_count    TEXT,
+            subscribers     TEXT,
+            vplink_url      TEXT,
+            arolink_url     TEXT,
+            status          TEXT NOT NULL DEFAULT 'pending',
+            target_channel  TEXT,
+            channel_msg_id  INTEGER,
+            channel_id      INTEGER,
+            error_note      TEXT,
+            added_by        INTEGER NOT NULL DEFAULT 0,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            posted_at       TEXT
+        )
+    """)
+
     # Ensure all existing usernames in the database have exactly one @ prefix
     try:
         cur.row_factory = sqlite3.Row
@@ -236,6 +259,7 @@ def init_db(db_path: str) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_access_user_channel ON user_channel_access(user_id, channel_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_posts_channel ON posts(channel_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_channels_active ON channels(is_active)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_link_queue_status ON link_queue(status, id)")
 
     conn.commit()
     logger.info("Database initialised at %s", db_path)
@@ -357,7 +381,10 @@ def add_channel(db_path: str, name: str, link: str,
 
 
 def update_channel(db_path: str, channel_id: int, **kwargs) -> bool:
-    allowed = {"name", "link", "price_inr", "description", "is_active", "chat_id", "media_counts"}
+    allowed = {
+        "name", "link", "price_inr", "description", "is_active",
+        "chat_id", "media_counts", "vplink_url", "arolink_url",
+    }
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     if not updates:
         return False
@@ -1110,3 +1137,150 @@ def set_setting(db_path: str, key: str, value: str) -> None:
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
         """, (key, value))
         conn.commit()
+
+
+# ── Batch Link Queue Helpers (/add_links + Hourly Auto-Poster) ────────────────
+
+def _normalize_queue_key(link: str) -> str:
+    """Case-preserving invite hash key; lowercased public username key."""
+    clean = (link or "").strip().rstrip("/")
+    if "/+" in clean or "joinchat/" in clean.lower():
+        # Preserve case of invite hash while normalizing protocol/domain
+        if "t.me/" in clean.lower():
+            idx = clean.lower().index("t.me/")
+            return "https://" + clean[idx:]
+        return clean
+    return clean.lower()
+
+
+def add_links_to_queue(
+    db_path: str,
+    links: list[str],
+    added_by: int,
+) -> dict:
+    """
+    Save a batch of channel links one by one into `link_queue` with sequential numbering (#1, #2, #3...).
+    Skips duplicates already present in the queue.
+    Returns:
+        {
+            "added": [(queue_id, clean_link), ...],
+            "duplicates": [(existing_id, clean_link, existing_status), ...],
+        }
+    """
+    conn = get_connection(db_path)
+    added: list[tuple[int, str]] = []
+    duplicates: list[tuple[int, str, str]] = []
+    seen_in_batch: set[str] = set()
+
+    with _WRITE_LOCK:
+        for raw_link in links:
+            clean_link = (raw_link or "").strip()
+            if not clean_link:
+                continue
+            norm = _normalize_queue_key(clean_link)
+            if norm in seen_in_batch:
+                continue
+            seen_in_batch.add(norm)
+
+            existing = conn.execute(
+                "SELECT id, status FROM link_queue WHERE norm_link = ? OR link = ? LIMIT 1",
+                (norm, clean_link),
+            ).fetchone()
+            if existing:
+                duplicates.append((int(existing["id"]), clean_link, str(existing["status"])))
+                continue
+
+            cur = conn.execute(
+                """
+                INSERT INTO link_queue (link, norm_link, status, added_by)
+                VALUES (?, ?, 'pending', ?)
+                """,
+                (clean_link, norm, int(added_by)),
+            )
+            added.append((int(cur.lastrowid), clean_link))
+        conn.commit()
+
+    return {"added": added, "duplicates": duplicates}
+
+
+def get_next_pending_queue_link(db_path: str) -> Optional[sqlite3.Row]:
+    """Return the lowest-numbered pending link in `link_queue` (#1, #2, #3...)."""
+    conn = get_connection(db_path)
+    return conn.execute(
+        "SELECT * FROM link_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1"
+    ).fetchone()
+
+
+def get_queue_link_by_id(db_path: str, queue_id: int) -> Optional[sqlite3.Row]:
+    conn = get_connection(db_path)
+    return conn.execute(
+        "SELECT * FROM link_queue WHERE id = ?", (int(queue_id),)
+    ).fetchone()
+
+
+def get_queue_links(
+    db_path: str,
+    status: Optional[str] = None,
+    limit: int = 100,
+) -> list:
+    conn = get_connection(db_path)
+    if status:
+        return conn.execute(
+            "SELECT * FROM link_queue WHERE status = ? ORDER BY id ASC LIMIT ?",
+            (status, int(limit)),
+        ).fetchall()
+    return conn.execute(
+        "SELECT * FROM link_queue ORDER BY id ASC LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+
+
+def get_queue_counts(db_path: str) -> dict:
+    conn = get_connection(db_path)
+    counts = {"pending": 0, "posted": 0, "expired": 0, "failed": 0, "total": 0}
+    rows = conn.execute(
+        "SELECT status, COUNT(*) AS cnt FROM link_queue GROUP BY status"
+    ).fetchall()
+    for r in rows:
+        st = str(r["status"] or "")
+        c = int(r["cnt"] or 0)
+        if st in counts:
+            counts[st] = c
+        counts["total"] += c
+    return counts
+
+
+def update_queue_link(db_path: str, queue_id: int, **kwargs) -> bool:
+    allowed = {
+        "link", "channel_name", "videos_count", "photos_count", "subscribers",
+        "vplink_url", "arolink_url", "status", "target_channel",
+        "channel_msg_id", "channel_id", "error_note", "posted_at",
+    }
+    updates = {k: v for k, v in kwargs.items() if k in allowed}
+    if not updates:
+        return False
+    setters = ", ".join(f"{k} = ?" for k in updates)
+    conn = get_connection(db_path)
+    with _WRITE_LOCK:
+        conn.execute(
+            f"UPDATE link_queue SET {setters} WHERE id = ?",
+            (*updates.values(), int(queue_id)),
+        )
+        conn.commit()
+    return True
+
+
+def delete_queue_link(db_path: str, queue_id: int) -> bool:
+    conn = get_connection(db_path)
+    with _WRITE_LOCK:
+        cur = conn.execute("DELETE FROM link_queue WHERE id = ?", (int(queue_id),))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def clear_pending_queue_links(db_path: str) -> int:
+    conn = get_connection(db_path)
+    with _WRITE_LOCK:
+        cur = conn.execute("DELETE FROM link_queue WHERE status = 'pending'")
+        conn.commit()
+        return cur.rowcount

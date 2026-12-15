@@ -1,29 +1,31 @@
 """
-bot.py — Channel Link Provider Bot (main entry point)
+bot.py — Channel Link Provider Bot (Batch Queue + Hourly Auto-Poster + VPLinks & AroLinks)
 
 Admin commands:
-  /post           — Broadcast image, text & buy button to Main Channel
+  /add_links      — Save a batch of channel links into DB queue with sequential numbering (#1, #2, #3...)
+  /queue          — View pending/posted numbered links & control hourly auto-posting
+  /postnow        — Immediately inspect & publish the next queued link to Main Channel
+  /dellink        — Remove a numbered link from the queue
+  /setinterval    — Configure auto-post interval in minutes (default: 60 = 1 hour)
+  /post           — Manually create & publish a post to Main Channel
   /posts          — List published broadcast posts
   /setmainchannel — Set default channel for broadcasts
-  /addchannel     — Add a new channel product (with join-request anti-leak)
-  /editchannel    — Edit channel name / link / price / description / chat_id
+  /addchannel     — Add a single channel directly
+  /editchannel    — Edit channel name / link / description / chat_id
   /delchannel     — Deactivate a channel
-  /channels       — List all channels (with IDs and chat_ids)
+  /channels       — List all channels
+  /checklinks     — Validate channel links & detect duplicates
+  /newlinks       — Compare links against active channels
   /getid          — Get Chat ID of current chat or forwarded channel post
-  /grantaccess    — Grant free access to a user
   /broadcast      — Broadcast a message to all bot users
   /stats          — Full statistics dashboard
   /users          — List recent users
-  /payments       — List paid payments for a channel
-  /ban            — Ban a user
-  /unban          — Unban a user
+  /ban / /unban   — Manage user blacklist
 
 User commands:
-  /start          — Welcome + register (supports deep-linking buy_{post_id})
-  /menu           — Browse available channels
-  /mypurchases    — View purchased channels with anti-leak protected access
+  /start          — Welcome + register (supports deep-linking q_{queue_id}, c_{channel_id}, buy_{post_id})
+  /menu           — Browse available channels (get final link via VPLinks & AroLinks)
   /help           — Instructions & FAQ guide
-  /verify         — Manually verify a Telegram Stars payment by Charge/Order ID
 """
 
 import asyncio
@@ -55,12 +57,13 @@ from telegram.constants import ParseMode, ChatMemberStatus
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, PreCheckoutQueryHandler, filters, ContextTypes, ConversationHandler,
+    MessageHandler, filters, ContextTypes, ConversationHandler,
     ChatJoinRequestHandler, ChatMemberHandler, TypeHandler,
 )
 
 import database as db
-import payments as pay
+import shorteners
+import channel_inspector as inspector
 from broadcast import broadcast_message
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -72,13 +75,16 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── Config ─────────────────────────────────────────────────────────────────────
-BOT_TOKEN                 = os.getenv("BOT_TOKEN", "")
-BOT_ID                    = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
-BOT_USERNAME              = os.getenv("BOT_USERNAME", "DirectChannelLink_A1_bot")
-STARS_WALLET_BOT_TOKEN    = os.getenv("STARS_WALLET_BOT_TOKEN", "").strip()
-STARS_WALLET_BOT_USERNAME = os.getenv("STARS_WALLET_BOT_USERNAME", "Stars_wallet1_bot").lstrip("@").strip()
-ADMIN_IDS                 = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
-DB_PATH                   = os.getenv("DATABASE_PATH", "bot_data.db")
+BOT_TOKEN                  = os.getenv("BOT_TOKEN", "")
+BOT_ID                     = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
+BOT_USERNAME               = os.getenv("BOT_USERNAME", "DirectChannelLink_A1_bot")
+VPLINK_API_TOKEN           = os.getenv("VPLINK_API_TOKEN", "").strip()
+VPLINK_API_URL             = os.getenv("VPLINK_API_URL", shorteners.DEFAULT_VPLINK_API_URL).strip()
+AROLINK_API_TOKEN          = os.getenv("AROLINK_API_TOKEN", "").strip()
+AROLINK_API_URL            = os.getenv("AROLINK_API_URL", shorteners.DEFAULT_AROLINK_API_URL).strip()
+AUTO_POST_INTERVAL_MINUTES = max(1, int(os.getenv("AUTO_POST_INTERVAL_MINUTES", "60") or "60"))
+ADMIN_IDS                  = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
+DB_PATH                    = os.getenv("DATABASE_PATH", "bot_data.db")
 BROADCAST_DELAY    = float(os.getenv("BROADCAST_DELAY", "0.05"))
 MAIN_CHANNEL_ID    = os.getenv("MAIN_CHANNEL_ID", "")
 MANDATORY_CHANNELS_RAW = os.getenv("MANDATORY_CHANNELS", "-1003833649347,-1003962377737,-1004296919279")
@@ -136,9 +142,9 @@ async def db_get_user_purchases(user_id: int) -> list:
     """Non-blocking: fetch user purchases in thread pool."""
     return await asyncio.to_thread(db.get_user_purchases, DB_PATH, user_id)
 
-async def db_get_payment_by_order(order_id: str):
-    """Non-blocking: fetch payment by order in thread pool."""
-    return await asyncio.to_thread(db.get_payment_by_order, DB_PATH, order_id)
+async def db_get_queue_link(queue_id: int):
+    """Non-blocking: fetch queued link row by ID."""
+    return await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, queue_id)
 
 
 # --- Mandatory-channel membership TTL cache ----------------------------------
@@ -264,7 +270,7 @@ async def track_user_action_fast(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
     AC_NAME, AC_LINK, AC_PRICE, AC_DESC, AC_CHAT_ID,   # add channel
     EC_FIELD, EC_VALUE,                                 # edit channel
     BC_MSG,                                             # broadcast
-    VERIFY_ID,                                          # manual verify
+    ADD_LINKS_WAIT,                                     # batch /add_links queue saver
     POST_PHOTO, POST_TEXT, POST_CHANNEL, POST_PRICE, POST_CROSS_PRICE, POST_TARGET, POST_PREVIEW, # channel broadcast wizard
     CHECKLINKS_WAIT,                                    # interactive /checklinks link validator
     NEWLINKS_WAIT,                                      # interactive /newlinks active-link comparator
@@ -294,40 +300,161 @@ def is_admin(user_id: int) -> bool:
 
 
 
-_STARS_WALLET_CLIENT: Optional[pay.StarsWalletClient] = None
+_SHORTENER_CLIENT: Optional[shorteners.LinkShortenerClient] = None
+_SHORTEN_LOCKS: dict[str, asyncio.Lock] = {}
 
 
-def is_dedicated_stars_wallet() -> bool:
-    """True when Stars payments are collected in a separate wallet bot (e.g. @Stars_wallet1_bot)."""
-    return bool(STARS_WALLET_BOT_TOKEN and STARS_WALLET_BOT_TOKEN != BOT_TOKEN)
+def get_shortener() -> shorteners.LinkShortenerClient:
+    """Return the singleton VPLinks + AroLinks URL shortener client."""
+    global _SHORTENER_CLIENT
+    if _SHORTENER_CLIENT is None:
+        _SHORTENER_CLIENT = shorteners.LinkShortenerClient(
+            vplink_token=VPLINK_API_TOKEN,
+            arolink_token=AROLINK_API_TOKEN,
+            vplink_api_url=VPLINK_API_URL,
+            arolink_api_url=AROLINK_API_URL,
+        )
+    return _SHORTENER_CLIENT
 
 
-def get_stars_wallet() -> pay.StarsWalletClient:
-    """Return the singleton Telegram Stars Wallet Bot client."""
-    global _STARS_WALLET_CLIENT
-    if _STARS_WALLET_CLIENT is None:
-        token = STARS_WALLET_BOT_TOKEN or BOT_TOKEN
-        uname = STARS_WALLET_BOT_USERNAME if STARS_WALLET_BOT_TOKEN else BOT_USERNAME
-        if not STARS_WALLET_BOT_TOKEN:
-            logger.warning(
-                "STARS_WALLET_BOT_TOKEN is not set in .env; falling back to main BOT_TOKEN for Stars."
-            )
-        _STARS_WALLET_CLIENT = pay.StarsWalletClient(token, default_username=uname)
-    return _STARS_WALLET_CLIENT
-
-
-def format_stars(
-    amount: float | int | None,
+async def get_or_create_shortened_links(
+    destination_url: str,
     *,
-    with_emoji: bool = True,
-    free_label: str = "FREE",
+    existing_vplink: str = "",
+    existing_arolink: str = "",
+    queue_id: Optional[int] = None,
+    channel_id: Optional[int] = None,
+) -> tuple[str, str]:
+    """
+    Ensure BOTH VPLinks and AroLinks shortened URLs exist for `destination_url`.
+    Uses cached DB values when present and generates any missing URL on demand,
+    persisting freshly generated links back to `link_queue` and/or `channels`.
+    """
+    vp_url = (existing_vplink or "").strip()
+    ar_url = (existing_arolink or "").strip()
+    if vp_url.startswith("http") and ar_url.startswith("http"):
+        return vp_url, ar_url
+
+    clean_dest = (destination_url or "").strip()
+    if not clean_dest:
+        return vp_url, ar_url
+
+    lock = _SHORTEN_LOCKS.get(clean_dest)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SHORTEN_LOCKS[clean_dest] = lock
+
+    async with lock:
+        # Re-read cached values from DB in case a concurrent caller just saved them
+        if queue_id is not None and (not vp_url or not ar_url):
+            q_row = await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, queue_id)
+            if q_row:
+                vp_url = vp_url or str(row_get(q_row, "vplink_url") or "").strip()
+                ar_url = ar_url or str(row_get(q_row, "arolink_url") or "").strip()
+        if channel_id is not None and (not vp_url or not ar_url):
+            c_row = await asyncio.to_thread(db.get_channel, DB_PATH, channel_id)
+            if c_row:
+                vp_url = vp_url or str(row_get(c_row, "vplink_url") or "").strip()
+                ar_url = ar_url or str(row_get(c_row, "arolink_url") or "").strip()
+
+        if vp_url.startswith("http") and ar_url.startswith("http"):
+            return vp_url, ar_url
+
+        client = get_shortener()
+        need_vp = not vp_url.startswith("http")
+        need_ar = not ar_url.startswith("http")
+
+        if need_vp and need_ar:
+            new_vp, new_ar = await client.shorten_both(clean_dest)
+            vp_url = new_vp or vp_url
+            ar_url = new_ar or ar_url
+        elif need_vp and client.vplink_configured:
+            try:
+                vp_url = await client.shorten_vplink(clean_dest)
+            except Exception as exc:
+                logger.warning("VPLinks shorten error for %s: %s", clean_dest, exc)
+        elif need_ar and client.arolink_configured:
+            try:
+                ar_url = await client.shorten_arolink(clean_dest)
+            except Exception as exc:
+                logger.warning("AroLinks shorten error for %s: %s", clean_dest, exc)
+
+        # Persist newly generated shortener URLs to DB so subsequent clicks are instant
+        updates: dict = {}
+        if vp_url.startswith("http"):
+            updates["vplink_url"] = vp_url
+        if ar_url.startswith("http"):
+            updates["arolink_url"] = ar_url
+
+        if updates:
+            if queue_id is not None:
+                await asyncio.to_thread(db.update_queue_link, DB_PATH, queue_id, **updates)
+            if channel_id is not None:
+                await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **updates)
+                invalidate_channel_cache()
+
+        return vp_url, ar_url
+
+
+def build_channel_post_caption(
+    channel_name: str,
+    videos: str = "",
+    photos: str = "",
+    *,
+    custom_text: str = "",
 ) -> str:
-    """Format a channel/payment amount in Telegram Stars (whole integers)."""
-    stars = pay.normalize_stars_amount(amount or 0)
-    if stars <= 0:
-        return free_label
-    unit = "Star" if stars == 1 else "Stars"
-    return f"⭐ {stars} {unit}" if with_emoji else f"{stars} {unit}"
+    """
+    Build the Main Channel post text with bold Channel Name, Videos, and Photos.
+    """
+    safe_name = html.escape((channel_name or "VIP Channel").strip())
+    vid_disp = html.escape(inspector.format_count_display(videos))
+    pho_disp = html.escape(inspector.format_count_display(photos))
+
+    header = "<blockquote><b>🔥 EXCLUSIVE CHANNEL DROP 🔥</b></blockquote>\n"
+    if custom_text:
+        header += f"<blockquote>{custom_text}</blockquote>\n"
+
+    return (
+        f"{header}"
+        f"<blockquote>📛 <b>Channel Name:</b> <b>{safe_name}</b>\n"
+        f"🎬 <b>Videos:</b> <b>{vid_disp}</b>\n"
+        f"📸 <b>Photos:</b> <b>{pho_disp}</b></blockquote>\n"
+        f"👇 <b>Tap the button below to get the final channel link:</b>"
+    )
+
+
+def build_bot_shortener_delivery_card(
+    channel_name: str,
+    videos: str = "",
+    photos: str = "",
+    vplink_url: str = "",
+    arolink_url: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """
+    Build the inside-bot message showing bold Channel Name, Videos, Photos
+    and BOTH shortener buttons (VPLinks + AroLinks) to get the final channel link.
+    """
+    safe_name = html.escape((channel_name or "VIP Channel").strip())
+    vid_disp = html.escape(inspector.format_count_display(videos))
+    pho_disp = html.escape(inspector.format_count_display(photos))
+
+    text = (
+        f"<blockquote>📛 <b>Channel Name:</b> <b>{safe_name}</b>\n"
+        f"🎬 <b>Videos:</b> <b>{vid_disp}</b>\n"
+        f"📸 <b>Photos:</b> <b>{pho_disp}</b></blockquote>\n"
+        f"<blockquote>🔓 <b>Tap any button below to get your Final Channel Link:</b>\n"
+        f"• <i>Both VPLinks and AroLinks open the exact same channel — choose either link!</i>\n"
+        f"──────────────────────────\n"
+        f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
+    )
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if vplink_url and vplink_url.startswith("http"):
+        rows.append([InlineKeyboardButton("🔗 Get Final Link — VPLinks 🚀", url=vplink_url)])
+    if arolink_url and arolink_url.startswith("http"):
+        rows.append([InlineKeyboardButton("🔗 Get Final Link — AroLinks 🚀", url=arolink_url)])
+    rows.append([InlineKeyboardButton("🛍️ Browse All Channels", callback_data="back_menu")])
+    return text, InlineKeyboardMarkup(rows)
 
 
 _ADULT_MENU_EMOJIS = [
@@ -428,9 +555,8 @@ def build_menu_text(
     )
     return (
         "<blockquote><b>🔞 EXCLUSIVE VIP CHANNELS DIRECTORY 🔥</b></blockquote>\n"
-        "<blockquote>✨ Select any VIP channel below to view full details, perks & unlock instant access:\n\n"
-        "💰 <i>Tap the sort buttons below to sort channels by price (Low ➔ High or High ➔ Low)</i>\n"
-        "⭐ <i>Instant Telegram Stars payment • Protected 1-click delivery</i>\n"
+        "<blockquote>✨ Select any channel below to view details &amp; get the final link:\n\n"
+        "🔗 <i>Get instant final link via VPLinks or AroLinks — 100% Free!</i>\n"
         f"{page_line}"
         "──────────────────────────\n"
         f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
@@ -442,9 +568,7 @@ def format_channel_menu_label(c, index: int = 1, target_em: float = 50.0) -> str
     Format /menu button label with:
     - 1, 2, 3... sequential nomenclature
     - Exactly 1 distinct adult emoji per row
-    - Price first, then Channel Name, then Videos count (no photos/images count)
-    - Right-padded with non-collapsing Braille blanks (\u2800) + \u200e so Telegram pushes
-      the text all the way to the LEFT side of the button instead of centering in the middle.
+    - Channel Name + Videos count (left-aligned via Braille blank right padding)
     """
     raw_name = unicodedata.normalize("NFKC", (row_get(c, "name") or "").strip())
     clean_name = _STRIP_TITLE_EMOJIS_RE.sub("", raw_name)
@@ -455,16 +579,13 @@ def format_channel_menu_label(c, index: int = 1, target_em: float = 50.0) -> str
         clean_name = clean_name[:35].rstrip() + "…"
 
     lead_emoji = _ADULT_MENU_EMOJIS[(max(1, index) - 1) % len(_ADULT_MENU_EMOJIS)]
-    price_val = float(row_get(c, "price_inr", 0) or 0)
-    price_tag = format_stars(price_val, with_emoji=False, free_label="FREE")
-
     videos_badge = _format_media_badge(row_get(c, "media_counts") or "")
     safe_name = f"\u2066{clean_name}\u2069\u200e"
 
     if videos_badge:
-        core_label = f"\u200e{index}. {lead_emoji} {price_tag} • {safe_name} • {videos_badge}"
+        core_label = f"\u200e{index}. {lead_emoji} {safe_name} • {videos_badge}"
     else:
-        core_label = f"\u200e{index}. {lead_emoji} {price_tag} • {safe_name}"
+        core_label = f"\u200e{index}. {lead_emoji} {safe_name}"
 
     if target_em > 0:
         cur_em = _visual_em_width(core_label)
@@ -476,22 +597,22 @@ def format_channel_menu_label(c, index: int = 1, target_em: float = 50.0) -> str
 
 def channel_list_keyboard(
     channels: list,
-    prefix: str = "buy",
-    sort_by: str = "price_asc",
+    prefix: str = "view",
+    sort_by: str = "videos_desc",
     page: int = 0,
     page_size: int = MENU_PAGE_SIZE,
 ) -> InlineKeyboardMarkup:
     sorted_channels = list(channels)
-    if sort_by == "price_asc":
+    if sort_by == "newest":
+        sorted_channels.sort(key=lambda c: -c["id"])
+    else:
+        # Default: Videos High -> Low, newest first as tie-breaker
         sorted_channels.sort(
             key=lambda c: (
-                float(row_get(c, "price_inr", 0) or 0),
                 -_extract_videos_count_num(row_get(c, "media_counts") or ""),
-                c["id"],
+                -c["id"],
             )
         )
-    elif sort_by == "price_desc":
-        sorted_channels.sort(key=lambda c: (-float(row_get(c, "price_inr", 0) or 0), c["id"]))
 
     total = len(sorted_channels)
     total_pages = max(1, (total + page_size - 1) // page_size)
@@ -502,11 +623,11 @@ def channel_list_keyboard(
     def _build_markup(target_em: float, items: list) -> InlineKeyboardMarkup:
         buttons = []
         if prefix == "view" and total > 1:
-            asc_txt = "✅ 💰 Price: Low ➔ High" if sort_by == "price_asc" else "💰 Price: Low ➔ High"
-            desc_txt = "✅ 💎 Price: High ➔ Low" if sort_by == "price_desc" else "💎 Price: High ➔ Low"
+            vid_txt = "✅ 🎬 Most Videos" if sort_by != "newest" else "🎬 Most Videos"
+            new_txt = "✅ 🆕 Latest Added" if sort_by == "newest" else "🆕 Latest Added"
             buttons.append([
-                InlineKeyboardButton(asc_txt, callback_data="menu_sort:price_asc"),
-                InlineKeyboardButton(desc_txt, callback_data="menu_sort:price_desc"),
+                InlineKeyboardButton(vid_txt, callback_data="menu_sort:videos_desc"),
+                InlineKeyboardButton(new_txt, callback_data="menu_sort:newest"),
             ])
 
         for idx, c in enumerate(items, start + 1):
@@ -614,9 +735,8 @@ def build_post_channel_keyboard(
 
     buttons = [[InlineKeyboardButton("➕ Paste New Invite Link", callback_data="post_ch:new")]]
     for c in page_channels:
-        p_label = "FREE 🎁" if (is_free or float(c["price_inr"] or 0) <= 0) else format_stars(c["price_inr"])
         buttons.append([InlineKeyboardButton(
-            f"📌 [#{c['id']}] {(c['name'] or '')[:26]} ({p_label})",
+            f"📌 [#{c['id']}] {(c['name'] or '')[:30]}",
             callback_data=f"post_ch:{c['id']}"
         )])
     if total_pages > 1:
@@ -939,7 +1059,13 @@ async def cb_check_subscription(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
     except Exception:
         pass
 
-    if resume_action.startswith("buy_") or resume_action.startswith("post_"):
+    if resume_action.startswith("q_"):
+        try:
+            queue_id = int(resume_action.split("_")[1])
+            return await handle_start_queue_link(update, ctx, queue_id)
+        except Exception as exc:
+            logger.error("Error resuming queue link %s: %s", resume_action, exc)
+    elif resume_action.startswith("buy_") or resume_action.startswith("post_") or resume_action.startswith("free_"):
         try:
             post_id = int(resume_action.split("_")[1])
             return await handle_start_buy_post(update, ctx, post_id)
@@ -1032,15 +1158,13 @@ async def send_protected_channel_link(bot, user_id: int, channel: db.sqlite3.Row
     )
 
     text = (
-        f"<blockquote><b>🎉 PAYMENT CONFIRMED • ACCESS GRANTED! 🎉</b></blockquote>\n"
-        f"<blockquote><b>🏆 VIP Channel:</b> <b>{channel['name']}</b>\n"
-        f"<b>👤 Subscriber ID:</b> <code>{user_id}</code>\n"
-        f"<b>⚡ Status:</b> <b>Active & Verified ✅</b></blockquote>\n"
+        f"<blockquote><b>🎉 ACCESS UNLOCKED • VIP CHANNEL LINK 🎉</b></blockquote>\n"
+        f"<blockquote>📛 <b>Channel Name:</b> <b>{html.escape(channel['name'] or 'VIP Channel')}</b>\n"
+        f"<b>👤 Member ID:</b> <code>{user_id}</code>\n"
+        f"<b>⚡ Status:</b> <b>Active &amp; Verified ✅</b></blockquote>\n"
         f"<blockquote><b>📌 IMPORTANT INSTRUCTIONS:</b>\n"
         f"1️⃣ <b>Click '🚀 Join VIP Channel Now' below immediately</b>\n"
         f"2️⃣ Do not forward or share this link with anyone\n"
-        f"3️⃣ Access is securely locked to your Telegram account</blockquote>\n"
-        f"<blockquote>⚠️ <b>ONE-TIME LINK — NO BACKUP AVAILABLE</b>\n"
         f"──────────────────────────\n"
         f"🏆 Admin - {ADMIN_CONTACT}</blockquote>\n\n"
         f"{action_text}"
@@ -1059,420 +1183,294 @@ async def send_protected_channel_link(bot, user_id: int, channel: db.sqlite3.Row
     )
 
 
-_PAYMENT_LOCKS: dict[str, asyncio.Lock] = {}
-_PAID_ORDER_CACHE: set[str] = set()
+# ──────────────────────────────────────────────────────────────────────────────
+# HOURLY BATCH LINK QUEUE AUTO-POSTER (VPLinks + AroLinks)
+# ──────────────────────────────────────────────────────────────────────────────
+
+_QUEUE_POST_LOCK = asyncio.Lock()
 
 
-async def _delete_payment_message_safe(bot, chat_id: int, message_id: int, user_id: int) -> None:
-    try:
-        await bot.delete_message(chat_id=chat_id, message_id=message_id)
-        logger.info("Deleted Stars checkout message for user %d (msg_id=%s)", user_id, message_id)
-    except Exception as exc:
-        logger.debug("Could not delete checkout message for user %d: %s", user_id, exc)
+def get_auto_post_interval_minutes() -> int:
+    raw = db.get_setting(DB_PATH, "auto_post_interval_minutes")
+    if raw and str(raw).strip().isdigit():
+        return max(1, int(str(raw).strip()))
+    return max(1, AUTO_POST_INTERVAL_MINUTES)
 
 
-async def _notify_admins_of_sale(
-    bot,
-    user_id: int,
-    channel_id: int,
-    channel_name: str,
-    amount: float,
-    order_id: str,
-    payment_id: str,
-    method: str | None,
-) -> None:
-    """Background task to notify admins after the buyer has already received their channel link."""
-    try:
-        user = await asyncio.to_thread(db.get_user, DB_PATH, user_id)
-        uname = format_user_display(user["username"], fallback="None") if user else "None"
-        full_name = f"{user['first_name']} {user['last_name']}".strip() if user else "Telegram User"
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        raw_payment_id = re.sub(r"^CLP\d+-", "", str(payment_id or "")).strip() or "N/A"
-        raw_order_id = re.sub(r"^CLP\d+-", "", str(order_id or "")).strip() or "N/A"
-
-        wallet = get_stars_wallet()
-        wallet_uname = wallet.username or STARS_WALLET_BOT_USERNAME or BOT_USERNAME
-        safe_full_name = html.escape(full_name or "Telegram User")
-        safe_channel_name = html.escape(str(channel_name or f"Channel #{channel_id}"))
-        admin_text = (
-            "<blockquote><b>⭐ New Sale! Payment Auto-Approved</b></blockquote>\n"
-            "<blockquote>"
-            f"👤 <b>User ID:</b> <code>{user_id}</code>\n"
-            f"👤 <b>Username:</b> {html.escape(uname)}\n"
-            f"👤 <b>Name:</b> {safe_full_name}\n"
-            f"🏷️ <b>Channel:</b> <b>{safe_channel_name}</b> (<code>#{channel_id}</code>)\n"
-            f"🆔 <b>Channel ID:</b> <code>#{channel_id}</code>\n"
-            f"⭐ <b>Stars Paid:</b> <b>{format_stars(amount, free_label='⭐ 0 Stars')}</b>\n"
-            f"💫 <b>Star Charge ID:</b> <code>{html.escape(raw_payment_id)}</code>\n"
-            f"🧾 <b>Order Ref ID:</b> <code>{html.escape(raw_order_id)}</code>\n"
-            f"🏦 <b>Stars Wallet:</b> @{html.escape(wallet_uname)}\n"
-            f"📲 <b>Method:</b> {html.escape(str(method or 'Telegram Stars'))}\n"
-            f"⏱️ <b>Time:</b> {now_str}</blockquote>\n\n"
-            f"✅ <i>Access link delivered with anti-leak protection!</i>"
-        )
-        for aid in get_admin_ids():
-            try:
-                await bot.send_message(chat_id=aid, text=admin_text, parse_mode=ParseMode.HTML)
-                logger.info("Admin %d notified of Stars payment %s", aid, payment_id)
-            except Exception as exc:
-                logger.error("Failed to notify admin %d: %s", aid, exc)
-    except Exception as exc:
-        logger.error("Error in _notify_admins_of_sale: %s", exc)
+def is_auto_post_enabled() -> bool:
+    raw = (db.get_setting(DB_PATH, "auto_post_enabled", "1") or "1").strip().lower()
+    return raw not in ("0", "false", "no", "off", "paused")
 
 
-async def process_successful_payment(
-    bot,
-    order_id: str,
-    payment_id: str,
-    amount_inr: float | None = None,
-    method: str | None = None,
-) -> bool:
-    """
-    Auto-approve a Telegram Stars payment with zero-latency link delivery:
-    1. Per-order lock prevents duplicate delivery if wallet update + backup poller fire simultaneously
-    2. Mark paid & grant access in DB
-    3. Deliver protected channel link AND delete Stars checkout message concurrently
-    4. Notify all admins in a background task so buyer never waits
-    """
-    lock = _PAYMENT_LOCKS.get(order_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _PAYMENT_LOCKS[order_id] = lock
-
-    async with lock:
-        if order_id in _PAID_ORDER_CACHE:
-            return True
-
-        payment = await asyncio.to_thread(db.get_payment_by_order, DB_PATH, order_id)
-        if not payment:
-            logger.warning("No payment record found for Stars order %s", order_id)
-            return False
-
-        already_paid = (payment["status"] == "paid")
-        user_id = payment["user_id"]
-        channel_id = payment["channel_id"]
-        amount = amount_inr if amount_inr is not None else payment["amount_inr"]
-
-        if not already_paid:
-            await asyncio.to_thread(db.confirm_payment, DB_PATH, order_id, payment_id)
-            STARS_INVOICE_CACHE.pop((user_id, channel_id), None)
-            logger.info(
-                "Stars payment confirmed in DB: order=%s, charge_id=%s, user=%d, channel=%d, stars=%s",
-                order_id, payment_id, user_id, channel_id, amount,
+async def _notify_admins_queue_alert(bot: Bot, text: str) -> None:
+    for aid in get_admin_ids():
+        try:
+            await bot.send_message(
+                chat_id=aid,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
             )
+        except Exception as exc:
+            logger.debug("Could not send queue alert to admin %d: %s", aid, exc)
+
+
+async def publish_queued_link(
+    bot: Bot,
+    queue_id: Optional[int] = None,
+) -> tuple[bool, str, Optional[dict]]:
+    """
+    Process and publish one numbered link from `link_queue` to the Main Channel:
+      1. Opens/inspects the channel automatically (t.me/s/ + Telethon MTProto for private invites)
+         to copy Channel Name, Videos count, and Photos count.
+      2. Generates BOTH VPLinks and AroLinks shortened URLs for the final channel link.
+      3. Syncs the channel record into `channels` so /menu and the 10-minute monitor stay updated.
+      4. Posts to Main Channel with bold Channel Name, Videos, Photos and 1 'Get Channel Link'
+         button opening the bot (?start=q_<id>) where users get BOTH VPLinks & AroLinks buttons.
+
+    Returns (ok, status_message, info_dict_or_None).
+    """
+    async with _QUEUE_POST_LOCK:
+        row = (
+            await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, queue_id)
+            if queue_id is not None
+            else await asyncio.to_thread(db.get_next_pending_queue_link, DB_PATH)
+        )
+        if not row:
+            return False, "No pending links in queue. Use /add_links to add a batch of links.", None
+
+        qid = int(row["id"])
+        raw_link = (row["link"] or "").strip()
+        default_main = await asyncio.to_thread(db.get_setting, DB_PATH, "main_channel_id") or MAIN_CHANNEL_ID
+        if not default_main:
+            return False, "No Main Channel configured. Use /setmainchannel first.", None
+
+        # Check if we already have this link in `channels` to reuse any stored media_counts if needed
+        existing_ch = await asyncio.to_thread(db.get_channel_by_link, DB_PATH, raw_link)
+        existing_name = (
+            row_get(row, "channel_name")
+            or (existing_ch["name"] if existing_ch else "")
+            or ""
+        )
+        existing_media = (existing_ch["media_counts"] if existing_ch else "") or ""
+
+        # 1. Inspect channel automatically (public t.me/s/ + Telethon MTProto for private invites)
+        details = await inspector.fetch_channel_details(
+            raw_link,
+            bot=bot,
+            alive_checker=check_channel_link_alive,
+            existing_name=existing_name,
+            existing_media=existing_media,
+        )
+        clean_link = details.get("clean_link") or raw_link
+
+        if not details.get("is_alive", True):
+            reason = str(details.get("status_reason") or "Expired or banned")
+            reason_low = reason.lower()
+            is_transient = any(
+                k in reason_low
+                for k in ("rate limit", "connection error", "busy", "timeout", "timed out", "throttling")
+            )
+            if is_transient:
+                logger.warning("[QUEUE POSTER] Transient error checking #%d (%s): %s — will retry.", qid, clean_link, reason)
+                return False, f"Transient check error on #{qid}: {reason}", None
+
+            await asyncio.to_thread(
+                db.update_queue_link,
+                DB_PATH,
+                qid,
+                status="expired",
+                error_note=reason,
+            )
+            logger.warning("[QUEUE POSTER] Marked queued link #%d (%s) as expired: %s", qid, clean_link, reason)
+            asyncio.create_task(
+                _notify_admins_queue_alert(
+                    bot,
+                    f"⚠️ <b>Hourly Queue Skipped Expired Link #{qid}</b>\n\n"
+                    f"🔗 <code>{html.escape(clean_link)}</code>\n"
+                    f"❌ <b>Reason:</b> <i>{html.escape(reason)}</i>",
+                )
+            )
+            return False, f"EXPIRED:#{qid}:{reason}", None
+
+        ch_name = (details.get("name") or f"VIP Channel #{qid}").strip()
+        videos_str = str(details.get("videos") or row_get(row, "videos_count") or "").strip()
+        photos_str = str(details.get("photos") or row_get(row, "photos_count") or "").strip()
+        subs_str = str(details.get("subscribers") or row_get(row, "subscribers") or "").strip()
+        media_summary = details.get("media_counts") or inspector.format_media_counts_summary(photos_str, videos_str)
+
+        # 2. Generate BOTH VPLinks & AroLinks shortened links for the final channel link
+        vp_url, ar_url = await get_or_create_shortened_links(
+            clean_link,
+            existing_vplink=str(row_get(row, "vplink_url") or (row_get(existing_ch, "vplink_url") if existing_ch else "") or ""),
+            existing_arolink=str(row_get(row, "arolink_url") or (row_get(existing_ch, "arolink_url") if existing_ch else "") or ""),
+            queue_id=qid,
+        )
+        if not vp_url and not ar_url:
+            err_msg = "Both VPLinks and AroLinks APIs failed to shorten this link."
+            logger.error("[QUEUE POSTER] #%d %s (%s)", qid, err_msg, clean_link)
+            return False, err_msg, None
+
+        # 3. Upsert into `channels` table so /menu & 10-min monitor stay in sync
+        admin_owner = int(row_get(row, "added_by") or (ADMIN_IDS[0] if ADMIN_IDS else 0))
+        if existing_ch:
+            channel_id = int(existing_ch["id"])
+            ch_updates: dict = {"name": ch_name, "link": clean_link, "is_active": 1, "price_inr": 0.0}
+            if media_summary:
+                ch_updates["media_counts"] = media_summary
+            if vp_url:
+                ch_updates["vplink_url"] = vp_url
+            if ar_url:
+                ch_updates["arolink_url"] = ar_url
+            await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **ch_updates)
         else:
-            _PAID_ORDER_CACHE.add(order_id)
-            logger.info("Stars payment %s already marked as paid.", order_id)
-            return True
-
-        _PAID_ORDER_CACHE.add(order_id)
-        channel = await db_get_channel(channel_id)
-
-        # Look up checkout prompt message to delete (in-memory cache first, DB fallback)
-        pay_msg_info = PAYMENT_MESSAGE_CACHE.pop(order_id, None) or PAYMENT_MESSAGE_CACHE.pop(user_id, None)
-        if not pay_msg_info:
-            pay_msg_info = (
-                await asyncio.to_thread(db.get_qr_message_info, DB_PATH, order_id)
-                or await asyncio.to_thread(db.get_latest_qr_message_for_user, DB_PATH, user_id)
+            channel_id = await asyncio.to_thread(
+                db.add_channel,
+                DB_PATH,
+                ch_name,
+                clean_link,
+                0.0,
+                "🌟 Exclusive VIP Channel • Get Final Link via VPLinks & AroLinks",
+                admin_owner,
+                None,
+                media_summary or None,
             )
+            ch_short_updates = {}
+            if vp_url:
+                ch_short_updates["vplink_url"] = vp_url
+            if ar_url:
+                ch_short_updates["arolink_url"] = ar_url
+            if ch_short_updates:
+                await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **ch_short_updates)
+        invalidate_channel_cache()
 
-        # Deliver channel link to buyer AND delete checkout card concurrently for instant delivery!
-        tasks = []
-        if channel:
-            tasks.append(send_protected_channel_link(bot, user_id, channel))
-        if pay_msg_info:
-            tasks.append(
-                _delete_payment_message_safe(bot, pay_msg_info["chat_id"], pay_msg_info["message_id"], user_id)
-            )
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        # 4. Build Main Channel post (bold Channel Name, Videos, Photos + 1 button -> bot ?start=q_<qid>)
+        post_text = build_channel_post_caption(ch_name, videos_str, photos_str)
+        deep_link = f"https://t.me/{BOT_USERNAME}?start=q_{qid}"
+        post_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔗 Get Channel Link 🔓", url=deep_link)]
+        ])
 
-        # Notify admins asynchronously in background so buyer link delivery is never delayed
-        ch_name = channel["name"] if channel else f"Channel #{channel_id}"
-        asyncio.create_task(
-            _notify_admins_of_sale(
-                bot, user_id, channel_id, ch_name, amount, order_id, payment_id, method
+        try:
+            try:
+                target_chat_id = int(default_main)
+            except (ValueError, TypeError):
+                target_chat_id = default_main
+
+            sent_msg = await bot.send_message(
+                chat_id=target_chat_id,
+                text=post_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=post_markup,
+                disable_web_page_preview=True,
             )
+        except Exception as send_exc:
+            logger.error("[QUEUE POSTER] Failed posting #%d to %s: %s", qid, default_main, send_exc)
+            return False, f"Failed to post to {default_main}: {send_exc}", None
+
+        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        await asyncio.to_thread(
+            db.update_queue_link,
+            DB_PATH,
+            qid,
+            link=clean_link,
+            channel_name=ch_name,
+            videos_count=videos_str,
+            photos_count=photos_str,
+            subscribers=subs_str,
+            vplink_url=vp_url,
+            arolink_url=ar_url,
+            status="posted",
+            target_channel=str(default_main),
+            channel_msg_id=sent_msg.message_id,
+            channel_id=channel_id,
+            error_note="",
+            posted_at=now_iso,
         )
-        return True
-
-
-async def _validate_star_pre_checkout(payload: str, from_user_id: int) -> tuple[bool, Optional[str]]:
-    """
-    Validate an incoming Telegram Stars pre_checkout_query before approving it.
-    Prevents double-charging users who already own access or paying for inactive channels.
-    """
-    order_id = pay.extract_order_id_from_payload(payload)
-    if not order_id:
-        return False, "Invalid payment reference. Please tap Buy again in the bot."
-
-    payment = await asyncio.to_thread(db.get_payment_by_order, DB_PATH, order_id)
-    if not payment:
-        return False, "This payment link has expired. Please tap Buy again in the bot."
-
-    if payment["status"] == "paid" or order_id in _PAID_ORDER_CACHE:
-        return False, "You already paid for this channel! Check your bot chat or /mypurchases."
-
-    channel_id = payment["channel_id"]
-    if from_user_id and await db_has_access(from_user_id, channel_id):
-        return False, "You already have access to this channel! Use /mypurchases in the bot."
-
-    channel = await db_get_channel(channel_id)
-    if not channel or not row_get(channel, "is_active", 1):
-        return False, "This channel is currently unavailable."
-
-    return True, None
-
-
-async def _handle_wallet_bot_update(
-    main_bot: Bot,
-    wallet: pay.StarsWalletClient,
-    upd: dict,
-) -> None:
-    """Handle one update received by the dedicated Stars Wallet Bot (@Stars_wallet1_bot)."""
-    try:
-        # 1. Pre-Checkout Query — MUST be answered within 10 seconds!
-        pcq = upd.get("pre_checkout_query")
-        if isinstance(pcq, dict):
-            pcq_id = str(pcq.get("id") or "")
-            payload = str(pcq.get("invoice_payload") or "")
-            from_uid = int((pcq.get("from") or {}).get("id") or 0)
-            ok, err_msg = await _validate_star_pre_checkout(payload, from_uid)
-            await wallet.answer_pre_checkout_query(pcq_id, ok=ok, error_message=err_msg)
-            logger.info(
-                "Stars wallet pre_checkout_query answered: ok=%s, user=%d, payload=%s",
-                ok, from_uid, payload,
+        # Also log in `posts` so /delpost & 10-min monitor know the Main Channel message ID
+        try:
+            await asyncio.to_thread(
+                db.create_post,
+                DB_PATH,
+                admin_owner,
+                channel_id,
+                ch_name,
+                "",
+                None,
+                0.0,
+                str(default_main),
+                sent_msg.message_id,
+                None,
             )
-            return
+        except Exception:
+            pass
 
-        msg = upd.get("message")
-        if not isinstance(msg, dict):
-            return
+        await asyncio.to_thread(db.set_setting, DB_PATH, "last_queue_post_ts", str(int(time.time())))
 
-        chat = msg.get("chat") or {}
-        chat_id = int(chat.get("id") or 0)
-        from_user = msg.get("from") or {}
-        from_uid = int(from_user.get("id") or 0)
-
-        # 2. Successful Telegram Stars Payment — credit received in @Stars_wallet1_bot!
-        sp = msg.get("successful_payment")
-        if isinstance(sp, dict):
-            payload = str(sp.get("invoice_payload") or "")
-            order_id = pay.extract_order_id_from_payload(payload)
-            charge_id = str(sp.get("telegram_payment_charge_id") or "").strip()
-            total_stars = int(sp.get("total_amount") or 0)
-            logger.info(
-                "Stars wallet received successful_payment: order=%s, charge_id=%s, user=%d, stars=%d",
-                order_id, charge_id, from_uid, total_stars,
-            )
-
-            delivered = await process_successful_payment(
-                main_bot,
-                order_id,
-                charge_id or f"star_{order_id}",
-                float(total_stars) if total_stars > 0 else None,
-                "Telegram Stars",
-            )
-            if chat_id:
-                try:
-                    main_url = f"https://t.me/{BOT_USERNAME}"
-                    note = (
-                        f"✅ <b>Payment Received: {format_stars(total_stars)}</b>\n\n"
-                        f"🚀 Your private VIP channel link has been delivered in <b>@{html.escape(BOT_USERNAME)}</b>!\n"
-                        f"Tap below to open the bot and join your channel:"
-                        if delivered
-                        else f"✅ <b>Payment Received: {format_stars(total_stars)}</b>\n\n"
-                        f"Please open <b>@{html.escape(BOT_USERNAME)}</b> or contact {html.escape(ADMIN_CONTACT)} with Ref: <code>{html.escape(charge_id or order_id)}</code>"
-                    )
-                    await wallet.send_message(
-                        chat_id=chat_id,
-                        text=note,
-                        reply_markup={
-                            "inline_keyboard": [[
-                                {"text": f"🚀 Open @{BOT_USERNAME}", "url": main_url}
-                            ]]
-                        },
-                    )
-                except Exception as send_exc:
-                    logger.debug("Optional receipt note on wallet bot skipped: %s", send_exc)
-            return
-
-        # 3. Direct private messages to @Stars_wallet1_bot (redirect users cleanly to main bot)
-        text = (msg.get("text") or "").strip()
-        if chat.get("type") == "private" and text and chat_id:
-            if is_admin(from_uid) and text.lower().startswith(("/balance", "/wallet", "/stats")):
-                bal = await wallet.get_my_star_balance()
-                bal_str = (
-                    format_stars(bal["amount"], free_label="⭐ 0 Stars")
-                    if bal is not None
-                    else "Unavailable"
-                )
-                await wallet.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"🏦 <b>Stars Wallet Status (@{html.escape(wallet.username)})</b>\n\n"
-                        f"⭐ <b>Current Star Balance:</b> <b>{bal_str}</b>\n"
-                        f"🤖 <b>Linked Store Bot:</b> @{html.escape(BOT_USERNAME)}"
-                    ),
-                )
-            else:
-                main_url = f"https://t.me/{BOT_USERNAME}"
-                await wallet.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"⭐ <b>Official Telegram Stars Payment Wallet</b>\n\n"
-                        f"This wallet securely collects Telegram Stars for <b>@{html.escape(BOT_USERNAME)}</b>.\n"
-                        f"To browse VIP channels, purchase access, or view your unlocked links, open the main bot below:"
-                    ),
-                    reply_markup={
-                        "inline_keyboard": [[
-                            {"text": f"🛍️ Open @{BOT_USERNAME}", "url": main_url}
-                        ]]
-                    },
-                )
-    except Exception as exc:
-        logger.error("Error handling Stars wallet bot update: %s", exc)
-
-
-async def stars_wallet_polling_worker(main_bot: Bot) -> None:
-    """
-    Long-polling background listener for the dedicated Telegram Stars Wallet Bot
-    (@Stars_wallet1_bot). Handles pre_checkout_query & successful_payment in real time
-    so Stars accumulate in @Stars_wallet1_bot while links are delivered from the main bot.
-    """
-    global STARS_WALLET_BOT_USERNAME
-    wallet = get_stars_wallet()
-    if not wallet.configured:
-        logger.error("Stars wallet polling worker cannot start: token not configured.")
-        return
-
-    try:
-        me = await wallet.get_me()
-        if me and me.get("username"):
-            STARS_WALLET_BOT_USERNAME = str(me["username"]).lstrip("@")
-        await wallet.delete_webhook(drop_pending_updates=False)
+        info = {
+            "queue_id": qid,
+            "channel_id": channel_id,
+            "channel_name": ch_name,
+            "videos": videos_str,
+            "photos": photos_str,
+            "vplink_url": vp_url,
+            "arolink_url": ar_url,
+            "target": str(default_main),
+            "msg_id": sent_msg.message_id,
+            "source": details.get("source", ""),
+        }
         logger.info(
-            "Stars Wallet Bot authenticated & listening: @%s (ID: %s)",
-            wallet.username, wallet.bot_id,
+            "[QUEUE POSTER] Posted #%d '%s' (Videos=%s, Photos=%s) to %s (Msg #%d) | VPLink=%s | AroLink=%s",
+            qid, ch_name, videos_str or "N/A", photos_str or "N/A",
+            default_main, sent_msg.message_id, bool(vp_url), bool(ar_url),
         )
-    except Exception as exc:
-        logger.error("Failed to initialize Stars Wallet Bot in startup: %s", exc)
-
-    offset: Optional[int] = None
-    while True:
-        try:
-            updates = await wallet.get_updates(
-                offset=offset,
-                timeout=25,
-                allowed_updates=["pre_checkout_query", "message"],
-            )
-            for upd in updates:
-                upd_id = upd.get("update_id")
-                if isinstance(upd_id, int):
-                    offset = upd_id + 1
-                asyncio.create_task(_handle_wallet_bot_update(main_bot, wallet, upd))
-        except asyncio.CancelledError:
-            logger.info("Stars Wallet Bot polling worker stopped.")
-            break
-        except pay.StarsAPIError as exc:
-            if exc.error_code == 409 or exc.status_code == 409:
-                logger.warning(
-                    "Stars Wallet Bot 409 Conflict (another instance polling @%s); retrying in 5s.",
-                    wallet.username,
-                )
-                await asyncio.sleep(5)
-            else:
-                logger.warning("Stars Wallet Bot polling API error: %s", exc)
-                await asyncio.sleep(3)
-        except Exception as exc:
-            logger.error("Unexpected error in stars_wallet_polling_worker: %s", exc)
-            await asyncio.sleep(3)
+        return True, f"Posted #{qid} to {default_main} (Msg #{sent_msg.message_id})", info
 
 
-async def handle_main_bot_pre_checkout(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Fallback pre_checkout_query handler on the main bot (used if no separate wallet token is set)."""
-    query = update.pre_checkout_query
-    if not query:
-        return
-    from_uid = query.from_user.id if query.from_user else 0
-    ok, err_msg = await _validate_star_pre_checkout(query.invoice_payload or "", from_uid)
-    await query.answer(ok=ok, error_message=err_msg)
-
-
-async def handle_main_bot_successful_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Fallback successful_payment handler on the main bot (used if no separate wallet token is set)."""
-    msg = update.effective_message
-    if not msg or not msg.successful_payment:
-        return
-    sp = msg.successful_payment
-    order_id = pay.extract_order_id_from_payload(sp.invoice_payload or "")
-    charge_id = str(sp.telegram_payment_charge_id or "").strip()
-    total_stars = int(sp.total_amount or 0)
-    await process_successful_payment(
-        ctx.bot,
-        order_id,
-        charge_id or f"star_{order_id}",
-        float(total_stars) if total_stars > 0 else None,
-        "Telegram Stars",
+async def hourly_link_queue_poster_worker(bot: Bot) -> None:
+    """
+    Background scheduler: posts queued links from `link_queue` one by one every 1 hour
+    (configurable via /setinterval, default 60 minutes).
+    Persists `last_queue_post_ts` in SQLite settings so restarts never double-post.
+    """
+    logger.info(
+        "Hourly Link Queue Auto-Poster started (interval=%d min, Telethon=%s).",
+        get_auto_post_interval_minutes(),
+        "ON" if inspector.is_telethon_configured() else "web-fallback",
     )
+    # Short startup settle delay so bot profile & DB are fully initialized
+    await asyncio.sleep(15)
 
-
-async def poll_pending_payments(bot) -> None:
-    """
-    Backup reconciliation worker checking pending Telegram Stars orders against
-    the wallet bot's getStarTransactions ledger every 10s.
-    Ensures zero missed deliveries even across bot restarts.
-    """
-    logger.info("Telegram Stars backup payment reconciler started.")
-    cycle = 0
     while True:
         try:
-            await asyncio.sleep(10)
-            cycle += 1
+            if is_auto_post_enabled():
+                next_item = await asyncio.to_thread(db.get_next_pending_queue_link, DB_PATH)
+                if next_item:
+                    interval_sec = get_auto_post_interval_minutes() * 60
+                    last_ts_raw = await asyncio.to_thread(db.get_setting, DB_PATH, "last_queue_post_ts", "0")
+                    try:
+                        last_ts = float(last_ts_raw or 0)
+                    except ValueError:
+                        last_ts = 0.0
 
-            pending_orders = await asyncio.to_thread(
-                db.get_all_pending_payments, DB_PATH, minutes=120, limit=100
-            )
-
-            # Periodically expire stale abandoned pending orders older than 24h
-            if cycle % 30 == 0:
-                await asyncio.to_thread(db.expire_old_pending_payments, DB_PATH, 24)
-
-            if not pending_orders:
-                continue
-
-            pending_map = {
-                p["razorpay_order_id"]: p
-                for p in pending_orders
-                if p["razorpay_order_id"] and p["razorpay_order_id"] not in _PAID_ORDER_CACHE
-            }
-            if not pending_map:
-                continue
-
-            wallet = get_stars_wallet()
-            if not wallet.configured:
-                continue
-
-            recent_txs = await wallet.get_recent_incoming_transactions(tail_window=150)
-            for tx in recent_txs:
-                oid = tx.get("order_id") or ""
-                if oid and oid in pending_map:
-                    p = pending_map[oid]
-                    logger.info(
-                        "Stars backup reconciler detected paid order: order=%s, charge_id=%s, stars=%s",
-                        oid, tx["charge_id"], tx["amount"],
-                    )
-                    await process_successful_payment(
-                        bot,
-                        oid,
-                        tx["charge_id"] or f"star_sync_{oid}",
-                        float(tx["amount"]) if tx.get("amount") else p["amount_inr"],
-                        "Telegram Stars (Auto-Sync)",
-                    )
+                    if (time.time() - last_ts) >= interval_sec:
+                        # Try up to 5 items in a cycle if expired links are skipped
+                        for _ in range(5):
+                            ok, msg, _ = await publish_queued_link(bot)
+                            if ok:
+                                break
+                            if msg.startswith("EXPIRED:"):
+                                await asyncio.sleep(2)
+                                continue
+                            # Transient error or missing target: stop and retry next tick
+                            break
+            await asyncio.sleep(30)
         except asyncio.CancelledError:
+            logger.info("Hourly Link Queue Auto-Poster stopped.")
             break
         except Exception as exc:
-            logger.error("Error in poll_pending_payments: %s", exc)
+            logger.error("Error in hourly_link_queue_poster_worker: %s", exc)
+            await asyncio.sleep(60)
 
 # ── Channel Link Periodic Health Monitor & Safe Deactivation ─────────────────
 
@@ -2508,49 +2506,21 @@ async def republish_channel_post(
             cross_price,
         )
 
-    # 4. Build caption & inline keyboard pointing to buy_{post_id} (linked to same channel_id!)
+    # 4. Build caption (bold Channel Name, Videos, Photos) & 1 button -> bot ?start=c_<channel_id>
     bot_username = BOT_USERNAME
-    if is_free:
-        header_block = (
-            f"<blockquote><b>🎁 EXCLUSIVE FREE VIP CHANNEL ACCESS 🎁</b></blockquote>\n"
-            + (f"<blockquote>{custom_text}</blockquote>\n" if custom_text else "")
-        )
-        price_line = "⭐ <b>Access Fee:</b> <b>FREE (0 Stars) 🎁</b>\n"
-        payment_mode_line = "⚡ <b>Instant Access:</b> Zero Payment • 100% Free Join"
-        action_line = "👇 <b>Tap the button below to join for free:</b>"
-        channel_keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🚀 Join Free Channel Now 🔓", url=channel["link"])]
-        ])
-    else:
-        header_block = (
-            f"<blockquote><b>🔥 EXCLUSIVE VIP CHANNEL ACCESS 🔥</b></blockquote>\n"
-            + (f"<blockquote>{custom_text}</blockquote>\n" if custom_text else "")
-        )
-        if cross_price and cross_price > 0:
-            price_line = (
-                f"⭐ <b>Access Fee:</b> <b>{format_stars(price)}</b> "
-                f"<s>{format_stars(cross_price)}</s> <i>(Limited Time Offer)</i>\n"
-            )
-        else:
-            price_line = f"⭐ <b>Access Fee:</b> <b>{format_stars(price)}</b> <i>(Limited Time Offer)</i>\n"
-        payment_mode_line = "⭐ <b>Payment Mode:</b> Telegram Stars (Instant 1-Tap Checkout)"
-        action_line = "👇 <b>Tap the button below to unlock instant VIP access:</b>"
-        channel_keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(
-                f"⭐ Unlock Instant Access — {format_stars(price, with_emoji=False)} 🔓",
-                url=f"https://t.me/{bot_username}?start=buy_{post_id}",
-            )]
-        ])
-
-    final_caption = (
-        f"{header_block}"
-        f"<blockquote><b>🌟 Channel:</b> <b>{html.escape(ch_name)}</b> (<code>#{channel_id}</code>)\n"
-        f"──────────────────────────\n"
-        f"{price_line}"
-        f"{payment_mode_line}</blockquote>\n"
-        f"<blockquote>⚠️ <b>ONE-TIME LINK — NO BACKUP AVAILABLE</b></blockquote>\n\n"
-        f"{action_line}"
+    photos_val, videos_val = inspector.parse_counts_from_media_text(row_get(channel, "media_counts") or "")
+    final_caption = build_channel_post_caption(
+        ch_name,
+        videos_val,
+        photos_val,
+        custom_text=custom_text,
     )
+    channel_keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "🔗 Get Channel Link 🔓",
+            url=f"https://t.me/{bot_username}?start=c_{channel_id}",
+        )]
+    ])
     if photo_file_id and len(final_caption) > 1024:
         final_caption = final_caption[:1020] + "..."
 
@@ -2696,8 +2666,6 @@ async def _notify_admins_of_dead_channels(
             safe_ch_name = f"\u2066{ch_name}\u2069\u200e"
             safe_short_name = f"\u2066{short_name}\u2069\u200e"
             link = (row_get(ch, "link") or "").strip()
-            price_val = float(row_get(ch, "price_inr", 0) or 0)
-            price_str = format_stars(price_val)
 
             if post_msg_ids:
                 msg_list = ", ".join(f"#{m}" for m in post_msg_ids[:5])
@@ -2706,7 +2674,7 @@ async def _notify_admins_of_dead_channels(
                 post_status = "ℹ️ No published Main Channel post in DB"
 
             item_blocks.append(
-                f"\u200e<b>{idx}. {safe_ch_name}</b> (ID: <code>#{cid}</code> • {price_str})\n"
+                f"\u200e<b>{idx}. {safe_ch_name}</b> (ID: <code>#{cid}</code>)\n"
                 f"🔗 <code>{html.escape(link)}</code>\n"
                 f"⚠️ <b>Status:</b> <i>{html.escape(reason)}</i>\n"
                 f"📌 🟢 Active in /menu • {post_status}"
@@ -3293,12 +3261,10 @@ async def _run_checklinks_validation(
         for i, (a_link, ch_info, is_alive, detail) in enumerate(already_present_links, 1):
             ch_name = html.escape(str(ch_info.get("name") or f"Channel #{ch_info.get('id')}"))
             ch_id = ch_info.get("id")
-            price_val = float(ch_info.get("price_inr") or 0)
-            price_str = format_stars(price_val)
             live_tag = "✅ Working" if is_alive else f"❌ {html.escape(detail)}"
             lines.append(
                 f"{i}. <code>{html.escape(a_link)}</code> — "
-                f"<b>Channel already present</b> (<b>{ch_name}</b> • ID #{ch_id} • {price_str} • {live_tag})"
+                f"<b>Channel already present</b> (<b>{ch_name}</b> • ID #{ch_id} • {live_tag})"
             )
 
     if dead_links:
@@ -3664,294 +3630,136 @@ async def handle_my_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
                     break
 
 
-async def cb_check_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle user clicking 'I've Paid — Check Status' for a Telegram Stars order."""
-    query = update.callback_query
-    ref_id = query.data.split(":", 1)[1]
-
-    payment = await asyncio.to_thread(db.get_payment_by_order, DB_PATH, ref_id)
-    if not payment:
-        await query.answer("❌ Payment reference not found.", show_alert=True)
-        return
-
-    if payment["status"] == "paid":
-        channel = await db_get_channel(payment["channel_id"])
-        await query.answer("✅ Payment verified! Delivering your link...", show_alert=True)
-        if channel:
-            await send_protected_channel_link(ctx.bot, query.from_user.id, channel)
-        return
-
-    # Check live with Telegram Stars Wallet Bot ledger (getStarTransactions)
-    try:
-        wallet = get_stars_wallet()
-        tx = await wallet.find_star_payment(ref_id)
-        if tx and tx.get("charge_id"):
-            await process_successful_payment(
-                ctx.bot,
-                ref_id,
-                tx["charge_id"],
-                float(tx["amount"]) if tx.get("amount") else payment["amount_inr"],
-                "Telegram Stars",
-            )
-            await query.answer("🎉 Stars payment verified! Access unlocked.", show_alert=True)
-            return
-        await query.answer(
-            "⏳ Stars payment not detected yet. Please tap '⭐ Pay ... Now' and complete checkout first.",
-            show_alert=True,
-        )
-    except Exception as exc:
-        logger.error("Error in cb_check_payment for %s: %s", ref_id, exc)
-        await query.answer(
-            "⚠️ Verifying with Telegram Stars... Your link will be delivered automatically right after payment.",
-            show_alert=True,
-        )
-
-
-# In-memory Stars invoice cache: (user_id, channel_id) -> {"order_id": ..., "invoice_url": ..., "stars": ..., "created_at": ...}
-STARS_INVOICE_CACHE: dict[tuple[int, int], dict] = {}
-_INVOICE_INFLIGHT_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
-
-# Tracks the active Stars payment prompt message per user/order so it is auto-deleted after payment
-PAYMENT_MESSAGE_CACHE: dict[int | str, dict] = {}
-
-
-async def get_or_create_stars_invoice(
-    user_id: int,
-    channel_id: int,
-    price: float,
+async def _deliver_channel_shortener_links(
+    update: Update,
+    ctx: ContextTypes.DEFAULT_TYPE,
+    *,
     channel_name: str,
-    post_id: int | None = None,
-) -> tuple[str, str, int]:
-    """
-    Create (or reuse within 15 min) a Telegram Stars (XTR) invoice link owned by
-    the dedicated Stars Wallet Bot (@Stars_wallet1_bot) and record the pending order in DB.
-    Returns (order_id, invoice_url, stars_amount).
-    """
-    stars = pay.normalize_stars_amount(price)
-    if stars < 1:
-        raise ValueError("Paid channel price must be at least 1 Star.")
-
-    key = (user_id, channel_id)
-    now = time.time()
-    cached = STARS_INVOICE_CACHE.get(key)
-    if (
-        cached
-        and (now - cached["created_at"] < 900)
-        and cached.get("stars") == stars
-        and cached.get("order_id") not in _PAID_ORDER_CACHE
-    ):
-        return cached["order_id"], cached["invoice_url"], cached["stars"]
-
-    lock = _INVOICE_INFLIGHT_LOCKS.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _INVOICE_INFLIGHT_LOCKS[key] = lock
-
-    async with lock:
-        now = time.time()
-        cached = STARS_INVOICE_CACHE.get(key)
-        if (
-            cached
-            and (now - cached["created_at"] < 900)
-            and cached.get("stars") == stars
-            and cached.get("order_id") not in _PAID_ORDER_CACHE
-        ):
-            return cached["order_id"], cached["invoice_url"], cached["stars"]
-
-        order_id = pay.make_order_id(channel_id)
-        wallet = get_stars_wallet()
-        clean_title = (channel_name or f"VIP Channel #{channel_id}").strip()
-        desc = f"Instant protected VIP access to {clean_title} (#{channel_id})."
-        invoice_url = await wallet.create_invoice_link(
-            title=clean_title,
-            description=desc,
-            order_id=order_id,
-            stars_amount=stars,
-            label=f"VIP Access (#{channel_id})",
-        )
-
-        # Record pending order in database before handing the checkout link to the buyer
-        await asyncio.to_thread(db.create_payment, DB_PATH, user_id, channel_id, order_id, float(stars))
-
-        STARS_INVOICE_CACHE[key] = {
-            "order_id": order_id,
-            "invoice_url": invoice_url,
-            "stars": stars,
-            "created_at": now,
-        }
-        return order_id, invoice_url, stars
-
-
-def build_stars_payment_text(
-    channel_name: str,
-    stars: int,
-    order_id: str,
-    cross_price: float | None = None,
-) -> str:
-    """Clear Telegram Stars checkout prompt shown inside the main bot."""
-    safe_name = html.escape((channel_name or "VIP Channel").strip())
-    cross_stars = pay.normalize_stars_amount(cross_price) if cross_price else 0
-    if cross_stars > stars:
-        price_str = f"<s>{format_stars(cross_stars)}</s> <b>{format_stars(stars)}</b>"
-    else:
-        price_str = f"<b>{format_stars(stars)}</b>"
-
-    return (
-        f"<blockquote><b>👑 {safe_name}</b>\n"
-        f"⭐ <b>Pay Amount:</b> {price_str}\n"
-        f"🧾 <b>Order Ref:</b> <code>{html.escape(order_id)}</code></blockquote>\n"
-        f"<blockquote>💫 <b>Tap the Telegram Stars button below for instant 1-tap checkout.</b>\n"
-        f"⚡ <b>Your private invite link is delivered right here automatically after payment!</b>\n"
-        f"⚠️ <i>One-time link • Admin: {ADMIN_CONTACT}</i></blockquote>"
-    )
-
-
-async def _background_send_stars_invoice(
-    bot: Bot,
-    user_id: int,
-    chat_id: int,
-    channel_id: int,
-    channel_name: str,
-    price: float,
-    post_id: int | None = None,
-    cross_price: float | None = None,
-    delete_msg_id: int | None = None,
+    link: str,
+    videos: str = "",
+    photos: str = "",
+    existing_vplink: str = "",
+    existing_arolink: str = "",
+    queue_id: Optional[int] = None,
+    channel_id: Optional[int] = None,
+    edit_query=None,
 ) -> None:
-    """Create a Telegram Stars invoice link via the wallet bot and send the checkout card."""
-    try:
-        order_id, invoice_url, stars = await get_or_create_stars_invoice(
-            user_id, channel_id, price, channel_name, post_id=post_id
-        )
-    except Exception as exc:
-        logger.error("Stars invoice creation failed for user %d channel %d: %s", user_id, channel_id, exc)
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                text="❌ Telegram Stars checkout encountered a temporary delay. Please tap the buy button again.",
-                parse_mode=ParseMode.HTML,
-            )
-        except Exception:
-            pass
-        return
-
-    prompt_text = build_stars_payment_text(channel_name, stars, order_id, cross_price=cross_price)
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"⭐ Pay {format_stars(stars, with_emoji=False)} Now", url=invoice_url)],
-        [InlineKeyboardButton("🔄 I've Paid — Check Status", callback_data=f"check_pay:{order_id}")],
-        [InlineKeyboardButton("« Browse All Channels", callback_data="back_menu")],
-    ])
-
-    try:
-        pay_msg = await bot.send_message(
-            chat_id=chat_id,
-            text=prompt_text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=keyboard,
-            disable_web_page_preview=True,
-        )
-        if pay_msg:
-            PAYMENT_MESSAGE_CACHE[user_id] = {
-                "chat_id": pay_msg.chat_id,
-                "message_id": pay_msg.message_id,
-            }
-            PAYMENT_MESSAGE_CACHE[order_id] = {
-                "chat_id": pay_msg.chat_id,
-                "message_id": pay_msg.message_id,
-            }
-            asyncio.create_task(
-                asyncio.to_thread(
-                    db.store_qr_message_id, DB_PATH, order_id, pay_msg.chat_id, pay_msg.message_id
-                )
-            )
-        if delete_msg_id:
+    """
+    Show the user a clean card with bold Channel Name, Videos, Photos and BOTH
+    shortener buttons (VPLinks + AroLinks) to get the final channel link.
+    """
+    vp_url, ar_url = await get_or_create_shortened_links(
+        link,
+        existing_vplink=existing_vplink,
+        existing_arolink=existing_arolink,
+        queue_id=queue_id,
+        channel_id=channel_id,
+    )
+    if not vp_url and not ar_url:
+        err_txt = "⚠️ Temporary link-shortener delay. Please tap the button again in a moment."
+        if edit_query is not None:
             try:
-                await bot.delete_message(chat_id=chat_id, message_id=delete_msg_id)
+                await edit_query.edit_message_text(err_txt, parse_mode=ParseMode.HTML)
+                return
             except Exception:
                 pass
-    except Exception as exc:
-        logger.error("Failed to send Stars payment card to user %d: %s", user_id, exc)
+        await reply_or_send_text(update, ctx, err_txt)
+        return
+
+    text, markup = build_bot_shortener_delivery_card(
+        channel_name=channel_name,
+        videos=videos,
+        photos=photos,
+        vplink_url=vp_url,
+        arolink_url=ar_url,
+    )
+    if edit_query is not None:
+        try:
+            await edit_query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+            return
+        except Exception:
+            pass
+    await reply_or_send_text(update, ctx, text, reply_markup=markup)
+
+
+async def handle_start_queue_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, queue_id: int) -> None:
+    """Handle user tapping 'Get Channel Link' on an hourly Main Channel post (?start=q_<id>)."""
+    q_row = await db_get_queue_link(queue_id)
+    if not q_row:
+        await reply_or_send_text(
+            update, ctx, "❌ This channel link is no longer available. Use /menu to browse all channels."
+        )
+        return
+
+    ch_name = row_get(q_row, "channel_name") or f"VIP Channel #{queue_id}"
+    videos = row_get(q_row, "videos_count") or ""
+    photos = row_get(q_row, "photos_count") or ""
+    ch_id = row_get(q_row, "channel_id")
+
+    await _deliver_channel_shortener_links(
+        update,
+        ctx,
+        channel_name=ch_name,
+        link=q_row["link"],
+        videos=videos,
+        photos=photos,
+        existing_vplink=row_get(q_row, "vplink_url") or "",
+        existing_arolink=row_get(q_row, "arolink_url") or "",
+        queue_id=queue_id,
+        channel_id=int(ch_id) if ch_id else None,
+    )
 
 
 async def handle_start_buy_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, post_id: int) -> None:
-    """Handle user opening bot via deep-link buy button from a channel post."""
-    user = update.effective_user
+    """Handle user opening bot via deep-link button from a channel post (?start=buy_<post_id>)."""
     post = await db_get_post(post_id)
     if not post:
-        await reply_or_send_text(update, ctx, "❌ This post or offer is no longer available. Use /menu to see all channels.")
+        await reply_or_send_text(update, ctx, "❌ This post is no longer available. Use /menu to see all channels.")
         return
 
     channel_id = post["channel_id"]
-    channel, already = await asyncio.gather(
-        db_get_channel(channel_id),
-        db_has_access(user.id, channel_id),
-    )
-    if not channel or not channel["is_active"]:
-        await reply_or_send_text(update, ctx, "❌ This channel is currently unavailable.")
-        return
-
-    price = post["price_inr"]
-    cross_price = row_get(post, "cross_price_inr")
-
-    if already:
-        await send_protected_channel_link(ctx.bot, user.id, channel)
-        return
-
-    # Check for free channel access — zero payment, direct link
-    if price <= 0:
-        await asyncio.to_thread(db.grant_free_access, DB_PATH, user.id, channel_id)
-        await send_protected_channel_link(ctx.bot, user.id, channel)
-        return
-
-    # Send Telegram Stars checkout card directly
-    chat_id = update.effective_chat.id if update.effective_chat else user.id
-    asyncio.create_task(
-        _background_send_stars_invoice(
-            bot=ctx.bot,
-            user_id=user.id,
-            chat_id=chat_id,
-            channel_id=channel_id,
-            channel_name=channel["name"],
-            price=price,
-            post_id=post_id,
-            cross_price=cross_price,
-        )
-    )
-
-
-async def handle_start_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE, channel_id: int) -> None:
-    """Handle direct channel purchase deep link."""
-    user = update.effective_user
-    channel, already = await asyncio.gather(
-        db_get_channel(channel_id),
-        db_has_access(user.id, channel_id),
-    )
+    channel = await db_get_channel(channel_id)
     if not channel or not row_get(channel, "is_active", 1):
         await reply_or_send_text(update, ctx, "❌ This channel is currently unavailable.")
         return
 
-    price = channel["price_inr"]
+    photos, videos = inspector.parse_counts_from_media_text(row_get(channel, "media_counts") or "")
+    await _deliver_channel_shortener_links(
+        update,
+        ctx,
+        channel_name=channel["name"],
+        link=channel["link"],
+        videos=videos,
+        photos=photos,
+        existing_vplink=row_get(channel, "vplink_url") or "",
+        existing_arolink=row_get(channel, "arolink_url") or "",
+        channel_id=channel_id,
+    )
 
-    if already:
-        await send_protected_channel_link(ctx.bot, user.id, channel)
+
+async def handle_start_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE, channel_id: int) -> None:
+    """Handle direct channel deep link (?start=c_<channel_id>)."""
+    channel = await db_get_channel(channel_id)
+    if not channel or not row_get(channel, "is_active", 1):
+        await reply_or_send_text(update, ctx, "❌ This channel is currently unavailable.")
         return
 
-    # Check for free channel access — zero payment, direct link
-    if price <= 0:
-        await asyncio.to_thread(db.grant_free_access, DB_PATH, user.id, channel_id)
-        await send_protected_channel_link(ctx.bot, user.id, channel)
-        return
-
-    # Send Telegram Stars checkout card directly
-    chat_id = update.effective_chat.id if update.effective_chat else user.id
-    asyncio.create_task(
-        _background_send_stars_invoice(
-            bot=ctx.bot,
-            user_id=user.id,
-            chat_id=chat_id,
-            channel_id=channel_id,
-            channel_name=channel["name"],
-            price=price,
-        )
+    photos, videos = inspector.parse_counts_from_media_text(row_get(channel, "media_counts") or "")
+    await _deliver_channel_shortener_links(
+        update,
+        ctx,
+        channel_name=channel["name"],
+        link=channel["link"],
+        videos=videos,
+        photos=photos,
+        existing_vplink=row_get(channel, "vplink_url") or "",
+        existing_arolink=row_get(channel, "arolink_url") or "",
+        channel_id=channel_id,
     )
 
 
@@ -3964,10 +3772,16 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await send_mandatory_channels_prompt(update, ctx, unjoined, arg_val)
         return
 
-    # Check for deep-linking arguments: /start buy_{post_id} or /start c_{channel_id}
+    # Check for deep-linking arguments: /start q_{queue_id}, /start buy_{post_id}, or /start c_{channel_id}
     if ctx.args:
         arg = ctx.args[0].strip()
-        if arg.startswith("buy_") or arg.startswith("post_") or arg.startswith("free_"):
+        if arg.startswith("q_"):
+            try:
+                queue_id = int(arg.split("_")[1])
+                return await handle_start_queue_link(update, ctx, queue_id)
+            except (IndexError, ValueError):
+                pass
+        elif arg.startswith("buy_") or arg.startswith("post_") or arg.startswith("free_"):
             try:
                 post_id = int(arg.split("_")[1])
                 return await handle_start_buy_post(update, ctx, post_id)
@@ -3981,18 +3795,16 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
                 pass
 
     welcome = (
-        f"<blockquote><b>🌟 Welcome, {user.first_name}! 🌟</b></blockquote>\n"
+        f"<blockquote><b>🌟 Welcome, {html.escape(user.first_name or 'Friend')}! 🌟</b></blockquote>\n"
         f"<blockquote><b>💎 VIP CHANNEL ACCESS PORTAL 💎</b>\n"
-        f"🚀 <i>Get instant, lifetime, protected access to top exclusive VIP Telegram channels.</i></blockquote>\n"
+        f"🚀 <i>Get instant access to exclusive Telegram channels — 100% Free!</i></blockquote>\n"
         f"<blockquote><b>📖 HOW IT WORKS (3 SIMPLE STEPS):</b>\n"
-        f"1️⃣ <b>Browse Channels:</b> Type /menu to view all available VIP channels & pricing.\n"
-        f"2️⃣ <b>Fast Telegram Stars Payment:</b> Tap the ⭐ Pay button for instant 1-tap Telegram Stars checkout.\n"
-        f"3️⃣ <b>Instant Delivery:</b> System automatically detects payment within seconds and sends your private invite link!</blockquote>\n"
+        f"1️⃣ <b>Browse Channels:</b> Type /menu or tap 'Get Channel Link' on any Main Channel post.\n"
+        f"2️⃣ <b>Pick a Shortener Link:</b> Choose either <b>VPLinks</b> or <b>AroLinks</b>.\n"
+        f"3️⃣ <b>Join Instantly:</b> Complete the quick verification page to open the final channel link!</blockquote>\n"
         f"<blockquote><b>📌 QUICK SHORTCUTS:</b>\n"
-        f"🛍️ /menu — Browse all channels & pricing\n"
-        f"🛒 /mypurchases — Access your bought channels\n"
-        f"ℹ️ /help — How to buy & FAQ guide</blockquote>\n"
-        f"<blockquote>⚠️ <b>ONE-TIME LINK — NO BACKUP AVAILABLE</b>\n"
+        f"🛍️ /menu — Browse all active channels\n"
+        f"ℹ️ /help — How to unlock links &amp; FAQ guide\n"
         f"──────────────────────────\n"
         f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
     )
@@ -4015,7 +3827,7 @@ async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await reply_or_send_text(update, ctx, "😔 No channels available right now. Check back soon!")
         return
 
-    sort_by = "price_asc"
+    sort_by = "videos_desc"
     if ctx.user_data is not None:
         ctx.user_data["menu_sort"] = sort_by
         ctx.user_data["menu_page"] = 0
@@ -4028,84 +3840,31 @@ async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_mypurchases(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    if user:
-        uname = f"@{user.username.lstrip('@')}" if user.username else ""
-    unjoined = await get_unjoined_mandatory_channels(ctx.bot, user.id)
-    if unjoined:
-        await send_mandatory_channels_prompt(update, ctx, unjoined, "mypurchases")
-        return
-
-    purchases = await db_get_user_purchases(user.id)
-    if not purchases:
-        await reply_or_send_text(
-            update, ctx,
-            "🛒 <b>No Active VIP Purchases Found</b>\n\n"
-            "You haven't unlocked any VIP channels yet.\n"
-            "👉 Tap /menu or browse below to explore our exclusive VIP channels!",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🛍️ Browse VIP Channels", callback_data="back_menu")]
-            ])
-        )
-        return
-
-    text = (
-        "<blockquote><b>👑 YOUR PURCHASED VIP CHANNELS 👑</b></blockquote>\n"
-        "<blockquote>✨ Tap on any channel below to retrieve your private, protected access link:\n\n"
-        "🔒 <i>Links are bound to your account and protected against sharing.</i></blockquote>"
-    )
-    await reply_or_send_text(
-        update, ctx,
-        text,
-        reply_markup=build_mypurchases_keyboard(purchases, page=0),
-        protect_content=True,
-    )
+    """Redirect legacy /mypurchases command to /menu since all channels are unlocked via VPLinks/AroLinks."""
+    await cmd_menu(update, ctx)
 
 
 async def cb_mypurchases_page(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Paginate /mypurchases list cleanly when a user has many purchases."""
     query = update.callback_query
-    try:
-        page = max(0, int(query.data.split(":", 1)[1]))
-    except (IndexError, ValueError):
-        page = 0
-    purchases = await db_get_user_purchases(query.from_user.id)
-    if not purchases:
-        await query.answer("No purchases found.")
-        return
-    total_pages = max(1, (len(purchases) + PURCHASES_PAGE_SIZE - 1) // PURCHASES_PAGE_SIZE)
-    page = max(0, min(page, total_pages - 1))
-    await query.answer(f"📄 Page {page + 1}/{total_pages}")
-    try:
-        await query.edit_message_reply_markup(
-            reply_markup=build_mypurchases_keyboard(purchases, page=page)
-        )
-    except Exception:
-        pass
+    if query:
+        await query.answer("Use /menu to browse all channels.")
 
 
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Detailed user and admin instruction guide with advanced formatting and emojis."""
+    """Detailed user and admin instruction guide."""
     uid = update.effective_user.id
     admin_status = is_admin(uid)
 
     guide = (
-        "<blockquote><b>📖 BOT INSTRUCTIONS & USER GUIDE 📖</b></blockquote>\n"
+        "<blockquote><b>📖 BOT INSTRUCTIONS &amp; USER GUIDE 📖</b></blockquote>\n"
         "<blockquote>Welcome to the automated <b>Channel Link Provider</b>! Here is your complete guide:\n\n"
-        "🛍️ <b>HOW TO PURCHASE VIP ACCESS:</b>\n"
-        "1️⃣ <b>Browse:</b> Open /menu or tap the buy button on any channel post.\n"
-        "2️⃣ <b>Telegram Stars Checkout:</b> Tap the <b>⭐ Pay Stars Now</b> button to open Telegram's native Stars payment sheet.\n"
-        "3️⃣ <b>1-Tap Confirmation:</b> Confirm payment using your Telegram Stars balance.\n"
-        "4️⃣ <b>Instant Auto-Delivery:</b> Payment is verified immediately and your private invite link is delivered right here!\n"
-        "5️⃣ <b>Join Promptly:</b> Tap '🚀 Join VIP Channel Now' to enter.</blockquote>\n"
-        "<blockquote>🔒 <b>ACCESS & SECURITY:</b>\n"
-        "• <b>One-Time Access:</b> Invite links are personal and bound to your Telegram account.\n"
-        "• <b>Anti-Leak Protection:</b> Forwarded links cannot be used by others.\n"
-        "• <b>Active Purchases:</b> Use /mypurchases anytime to retrieve your active purchased links.</blockquote>\n"
+        "🔗 <b>HOW TO GET ANY CHANNEL LINK:</b>\n"
+        "1️⃣ <b>Browse:</b> Open /menu or tap <b>'Get Channel Link'</b> on any hourly channel post.\n"
+        "2️⃣ <b>Choose Link Server:</b> Tap either the <b>VPLinks</b> or <b>AroLinks</b> button.\n"
+        "3️⃣ <b>Unlock:</b> Complete the short verification page and join the final channel immediately!</blockquote>\n"
         "<blockquote>📌 <b>AVAILABLE USER COMMANDS:</b>\n"
-        "• /start — Welcome portal & quick actions\n"
-        "• /menu — Browse VIP channels & pricing\n"
-        "• /mypurchases — View your active channel links\n"
+        "• /start — Welcome portal &amp; quick actions\n"
+        "• /menu — Browse all active channels\n"
         "• /help — Show this instructions guide\n"
         "──────────────────────────\n"
         f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
@@ -4113,22 +3872,23 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     if admin_status:
         admin_section = (
-            "\n<blockquote>👑 <b>ADMIN COMMANDS & SHORTCUTS:</b>\n"
-            "• /post — Create & broadcast promotional post to main channel\n"
+            "\n<blockquote>👑 <b>ADMIN COMMANDS &amp; BATCH QUEUE:</b>\n"
+            "• /add_links — Send a batch of channel links in one shot (saved with numbering #1, #2, #3...)\n"
+            "• /queue — View pending/posted numbered links &amp; pause/resume hourly auto-poster\n"
+            "• /postnow [num] — Immediately inspect &amp; post the next queued link (or #num)\n"
+            "• /dellink &lt;num&gt; — Remove a numbered link from the queue\n"
+            "• /setinterval &lt;min&gt; — Set auto-post interval in minutes (default: 60 = 1 hour)\n"
+            "• /post — Manually create &amp; publish a channel post\n"
             "• /posts — View recent broadcast posts\n"
-            "• /setmainchannel — Set default channel for posts\n"
-            "• /addchannel — Add new VIP channel product\n"
-            "• /editchannel — Edit channel details/price/link\n"
+            "• /setmainchannel — Set default Main Channel for auto-posts\n"
+            "• /addchannel — Add a single channel directly\n"
+            "• /editchannel — Edit channel details/link\n"
             "• /delchannel — Deactivate a channel\n"
             "• /channels — List all channels\n"
-            "• /checklinks — Validate channel links & get working links\n"
-            "• /newlinks — Compare links with active channels & get unadded links\n"
-            "• /stats — Full sales & revenue dashboard\n"
+            "• /checklinks — Validate channel links &amp; detect duplicates\n"
+            "• /newlinks — Compare links with active channels &amp; get unadded links\n"
+            "• /stats — Full bot &amp; queue statistics dashboard\n"
             "• /users — View recent registered users\n"
-            "• /payments — View channel payments\n"
-            "• /wallet — View Stars wallet balance & recent Star transactions\n"
-            "• /check &lt;id&gt; — Inspect Star payment or order ID live\n"
-            "• /grantaccess — Grant free access to user\n"
             "• /broadcast — Send message to all bot users\n"
             "• /ban / /unban — Manage user blacklist</blockquote>"
         )
@@ -4148,14 +3908,330 @@ async def cb_guide_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# CHANNEL VIEW / BUY (inline buttons)
+# ADMIN — BATCH LINK QUEUE (/add_links, /queue, /postnow, /dellink, /setinterval)
+# ──────────────────────────────────────────────────────────────────────────────
+
+async def _save_batch_links_and_reply(
+    update: Update,
+    ctx: ContextTypes.DEFAULT_TYPE,
+    raw_text: str,
+    entities=None,
+) -> int:
+    links = extract_telegram_links(raw_text, entities=entities)
+    if not links:
+        await update.message.reply_text(
+            "⚠️ No valid Telegram channel links found.\n\n"
+            "Please paste one or more links (e.g. <code>https://t.me/+xxxx</code> or <code>https://t.me/channel</code>), "
+            "or type /cancel to abort.",
+            parse_mode=ParseMode.HTML,
+        )
+        return ADD_LINKS_WAIT
+
+    admin_id = update.effective_user.id
+    res = await asyncio.to_thread(db.add_links_to_queue, DB_PATH, links, admin_id)
+    added = res["added"]
+    dups = res["duplicates"]
+    counts = await asyncio.to_thread(db.get_queue_counts, DB_PATH)
+    interval_min = get_auto_post_interval_minutes()
+
+    lines = ["✅ <b>Batch Links Saved to Queue!</b>\n"]
+    lines.append(
+        f"📥 <b>Newly Added:</b> <b>{len(added)}</b> • "
+        f"🔁 <b>Duplicates Skipped:</b> <b>{len(dups)}</b>\n"
+        f"📋 <b>Total Pending in Queue:</b> <b>{counts['pending']}</b> "
+        f"(Posted: {counts['posted']} | Auto-Post: Every <b>{interval_min} min</b>)\n"
+    )
+
+    if added:
+        lines.append("<b>Saved Links (Numbered):</b>")
+        for qid, lnk in added[:25]:
+            lines.append(f"<b>#{qid}.</b> <code>{html.escape(lnk)}</code>")
+        if len(added) > 25:
+            lines.append(f"<i>…and {len(added) - 25} more (numbered #{added[25][0]}–#{added[-1][0]})</i>")
+
+    if dups:
+        lines.append(f"\n🔁 <b>Already in Queue ({len(dups)}):</b>")
+        for eid, lnk, st in dups[:10]:
+            lines.append(f"• <b>#{eid}</b> ({st}): <code>{html.escape(lnk)}</code>")
+        if len(dups) > 10:
+            lines.append(f"<i>…and {len(dups) - 10} more duplicates</i>")
+
+    if not inspector.is_telethon_configured():
+        lines.append(
+            "\n💡 <i>Tip: Set <code>TG_API_ID</code>, <code>TG_API_HASH</code>, and <code>TG_STRING_SESSION</code> in "
+            "<code>.env</code> (run <code>generate_telethon_session.py</code>) so private <code>t.me/+</code> links "
+            "automatically copy exact Videos &amp; Photos counts!</i>"
+        )
+
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🚀 Post Next Link Now", callback_data="queue_act:post_next"),
+            InlineKeyboardButton("📋 View Queue", callback_data="queue_act:refresh"),
+        ]
+    ])
+    full_txt = "\n".join(lines)
+    if len(full_txt) > 3950:
+        full_txt = full_txt[:3900] + "\n<i>…(use /queue to view full list)</i>"
+
+    await update.message.reply_text(
+        full_txt,
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+    return ConversationHandler.END
+
+
+async def cmd_add_links(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """Admin command /add_links — save a batch of channel links into DB with sequential numbering."""
+    if not is_admin(update.effective_user.id):
+        return ConversationHandler.END
+
+    msg = update.message
+    # Support pasting links right alongside the command: /add_links https://t.me/+a https://t.me/+b
+    raw_full = (msg.text or msg.caption or "") if msg else ""
+    after_cmd = re.sub(r"^/\w+(?:@\w+)?\s*", "", raw_full, count=1).strip()
+    if after_cmd and extract_telegram_links(after_cmd, entities=msg.entities if msg else None):
+        return await _save_batch_links_and_reply(update, ctx, after_cmd, entities=msg.entities if msg else None)
+
+    counts = await asyncio.to_thread(db.get_queue_counts, DB_PATH)
+    await update.message.reply_text(
+        "📥 <b>Add Channel Links to Auto-Post Queue</b>\n\n"
+        "Send your <b>batch of Telegram channel links in one shot</b> (one per line or separated by spaces).\n\n"
+        "✅ Each link will be saved one by one in the database with sequential numbering (<b>#1, #2, #3…</b>).\n"
+        f"⏱️ The bot automatically opens each channel, copies <b>Channel Name</b>, <b>Videos</b> &amp; <b>Photos</b>, "
+        f"generates both <b>VPLinks</b> &amp; <b>AroLinks</b>, and posts <b>1 link every {get_auto_post_interval_minutes()} min</b>!\n\n"
+        f"📊 Currently pending in queue: <b>{counts['pending']}</b>\n"
+        "Type /cancel anytime to abort.",
+        parse_mode=ParseMode.HTML,
+    )
+    return ADD_LINKS_WAIT
+
+
+async def add_links_receive(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """Receive batch links after /add_links and save them numbered in DB."""
+    if not is_admin(update.effective_user.id):
+        return ConversationHandler.END
+    msg = update.message
+    raw_text = (msg.text or msg.caption or "") if msg else ""
+    entities = (msg.entities or msg.caption_entities) if msg else None
+    return await _save_batch_links_and_reply(update, ctx, raw_text, entities=entities)
+
+
+def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
+    counts = db.get_queue_counts(DB_PATH)
+    pending = db.get_queue_links(DB_PATH, status="pending", limit=25)
+    enabled = is_auto_post_enabled()
+    interval_min = get_auto_post_interval_minutes()
+    last_ts_raw = db.get_setting(DB_PATH, "last_queue_post_ts", "0")
+    try:
+        last_ts = float(last_ts_raw or 0)
+    except ValueError:
+        last_ts = 0.0
+
+    if not enabled:
+        next_run_str = "⏸️ Paused"
+    elif counts["pending"] == 0:
+        next_run_str = "Idle (queue empty)"
+    elif last_ts <= 0:
+        next_run_str = "Due immediately (next 30s tick)"
+    else:
+        rem = max(0, int((last_ts + interval_min * 60) - time.time()))
+        if rem == 0:
+            next_run_str = "Due now (within 30s)"
+        else:
+            mins, secs = divmod(rem, 60)
+            next_run_str = f"in {mins}m {secs}s"
+
+    telethon_str = "✅ Active (Exact private Videos/Photos)" if inspector.is_telethon_configured() else "⚠️ Web-only (set TG_STRING_SESSION for private counts)"
+    shortener = get_shortener()
+    vp_ok = "✅" if shortener.vplink_configured else "❌"
+    ar_ok = "✅" if shortener.arolink_configured else "❌"
+
+    lines = [
+        "<blockquote><b>📋 Batch Link Queue &amp; Hourly Auto-Poster</b></blockquote>",
+        "<blockquote>"
+        f"⏳ <b>Pending:</b> <b>{counts['pending']}</b> | ✅ <b>Posted:</b> <b>{counts['posted']}</b> | ❌ <b>Expired:</b> <b>{counts['expired']}</b>\n"
+        f"⏱️ <b>Auto-Post:</b> {'🟢 ON' if enabled else '⏸️ PAUSED'} (Every <b>{interval_min} min</b>) • Next: <b>{next_run_str}</b>\n"
+        f"🔍 <b>Inspector:</b> {telethon_str}\n"
+        f"🔗 <b>Shorteners:</b> VPLinks {vp_ok} • AroLinks {ar_ok}</blockquote>",
+    ]
+
+    if pending:
+        lines.append("<blockquote><b>Upcoming Numbered Queue:</b>")
+        for r in pending[:20]:
+            label = html.escape((row_get(r, "channel_name") or "").strip())
+            lnk = html.escape((r["link"] or "").strip())
+            if label:
+                lines.append(f"<b>#{r['id']}.</b> {label} — <code>{lnk}</code>")
+            else:
+                lines.append(f"<b>#{r['id']}.</b> <code>{lnk}</code>")
+        if counts["pending"] > 20:
+            lines.append(f"<i>…and {counts['pending'] - 20} more pending links</i>")
+        lines[-1] += "</blockquote>"
+    else:
+        lines.append("<blockquote><i>Queue is empty. Use /add_links to add a batch of channel links!</i></blockquote>")
+
+    toggle_label = "⏸️ Pause Hourly Auto-Post" if enabled else "▶️ Resume Hourly Auto-Post"
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚀 Post Next Link Now", callback_data="queue_act:post_next")],
+        [
+            InlineKeyboardButton(toggle_label, callback_data="queue_act:toggle_auto"),
+            InlineKeyboardButton("🔄 Refresh", callback_data="queue_act:refresh"),
+        ],
+    ])
+    return "\n".join(lines), kb
+
+
+async def cmd_queue(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command /queue — view numbered pending links and hourly auto-poster controls."""
+    if not is_admin(update.effective_user.id):
+        return
+    text, kb = await asyncio.to_thread(_build_queue_dashboard)
+    await update.message.reply_text(
+        text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True
+    )
+
+
+async def cmd_postnow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command /postnow [queue_number] — immediately inspect & post the next queued link."""
+    if not is_admin(update.effective_user.id):
+        return
+
+    target_qid: Optional[int] = None
+    if ctx.args:
+        raw = ctx.args[0].strip().lstrip("#")
+        if raw.isdigit():
+            target_qid = int(raw)
+        else:
+            await update.message.reply_text("Usage: <code>/postnow</code> or <code>/postnow 5</code>", parse_mode=ParseMode.HTML)
+            return
+
+    status_msg = await update.message.reply_text(
+        "⏳ Opening channel, copying <b>Channel Name</b>, <b>Videos</b> &amp; <b>Photos</b>, "
+        "generating <b>VPLinks</b> + <b>AroLinks</b>, and posting to Main Channel…",
+        parse_mode=ParseMode.HTML,
+    )
+    ok, msg_info, info = await publish_queued_link(ctx.bot, queue_id=target_qid)
+    if ok and info:
+        await status_msg.edit_text(
+            f"🎉 <b>Posted Queued Link #{info['queue_id']} Successfully!</b>\n\n"
+            f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
+            f"🎬 <b>Videos:</b> <b>{html.escape(inspector.format_count_display(info['videos']))}</b>\n"
+            f"📸 <b>Photos:</b> <b>{html.escape(inspector.format_count_display(info['photos']))}</b>\n"
+            f"🔗 <b>VPLinks:</b> <code>{html.escape(info['vplink_url'] or 'N/A')}</code>\n"
+            f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>\n"
+            f"📢 <b>Main Channel:</b> <code>{html.escape(info['target'])}</code> (Msg <code>#{info['msg_id']}</code>)",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    else:
+        await status_msg.edit_text(
+            f"❌ <b>Could not post queued link:</b>\n<code>{html.escape(msg_info)}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+async def cmd_dellink(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command /dellink <queue_number> — remove a numbered link from the queue."""
+    if not is_admin(update.effective_user.id):
+        return
+    if not ctx.args:
+        await update.message.reply_text("Usage: <code>/dellink &lt;number&gt;</code> (e.g. <code>/dellink 3</code>)", parse_mode=ParseMode.HTML)
+        return
+    raw = ctx.args[0].strip().lstrip("#")
+    if not raw.isdigit():
+        await update.message.reply_text("⚠️ Please provide a valid numeric queue ID (e.g. <code>/dellink 3</code>).", parse_mode=ParseMode.HTML)
+        return
+    qid = int(raw)
+    deleted = await asyncio.to_thread(db.delete_queue_link, DB_PATH, qid)
+    if deleted:
+        await update.message.reply_text(f"🗑️ Removed queued link <b>#{qid}</b>.", parse_mode=ParseMode.HTML)
+    else:
+        await update.message.reply_text(f"❌ Queued link <b>#{qid}</b> not found.", parse_mode=ParseMode.HTML)
+
+
+async def cmd_setinterval(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command /setinterval <minutes> — configure hourly auto-poster interval (default 60 min)."""
+    if not is_admin(update.effective_user.id):
+        return
+    if not ctx.args or not ctx.args[0].strip().isdigit():
+        await update.message.reply_text(
+            f"⏱️ Current auto-post interval: <b>{get_auto_post_interval_minutes()} minutes</b>\n\n"
+            "Usage: <code>/setinterval &lt;minutes&gt;</code> (e.g. <code>/setinterval 60</code> for 1 hour)",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    mins = max(1, int(ctx.args[0].strip()))
+    await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_interval_minutes", str(mins))
+    await update.message.reply_text(
+        f"✅ Auto-post interval updated to <b>{mins} minute(s)</b>.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline queue control buttons (Post Next Now, Pause/Resume, Refresh)."""
+    query = update.callback_query
+    if not is_admin(query.from_user.id):
+        await query.answer("⛔ Admin only.", show_alert=True)
+        return
+
+    action = query.data.split(":", 1)[1] if ":" in query.data else "refresh"
+    if action == "toggle_auto":
+        new_val = "0" if is_auto_post_enabled() else "1"
+        await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_enabled", new_val)
+        await query.answer("▶️ Hourly auto-posting resumed!" if new_val == "1" else "⏸️ Hourly auto-posting paused!")
+        text, kb = await asyncio.to_thread(_build_queue_dashboard)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            pass
+    elif action == "post_next":
+        await query.answer("⏳ Posting next queued link...")
+        ok, msg_info, info = await publish_queued_link(ctx.bot)
+        if ok and info:
+            await ctx.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=(
+                    f"🎉 <b>Posted Queued Link #{info['queue_id']}!</b>\n"
+                    f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
+                    f"🎬 <b>Videos:</b> <b>{html.escape(inspector.format_count_display(info['videos']))}</b>\n"
+                    f"📸 <b>Photos:</b> <b>{html.escape(inspector.format_count_display(info['photos']))}</b>\n"
+                    f"🔗 <b>VPLinks:</b> <code>{html.escape(info['vplink_url'] or 'N/A')}</code>\n"
+                    f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>"
+                ),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        else:
+            await ctx.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=f"❌ <b>Could not post next link:</b> <code>{html.escape(msg_info)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        text, kb = await asyncio.to_thread(_build_queue_dashboard)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            pass
+    else:
+        await query.answer("🔄 Refreshed")
+        text, kb = await asyncio.to_thread(_build_queue_dashboard)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            pass
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# CHANNEL VIEW / SHORTENER LINK DELIVERY (inline buttons)
 # ──────────────────────────────────────────────────────────────────────────────
 
 async def cb_view_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
     channel_id = int(query.data.split(":")[1])
-    # Run channel fetch and mandatory check concurrently for speed
     channel, unjoined = await asyncio.gather(
         db_get_channel(channel_id),
         get_unjoined_mandatory_channels(ctx.bot, query.from_user.id),
@@ -4164,194 +4240,31 @@ async def cb_view_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
         await query.edit_message_text("❌ Channel not found or no longer available.")
         return
 
-    user_id = query.from_user.id
     if unjoined:
         await send_mandatory_channels_prompt(query, ctx, unjoined, f"c_{channel_id}")
         return
 
-    already = await db_has_access(user_id, channel_id)
-    if already:
-        await send_protected_channel_link(ctx.bot, user_id, channel)
-        return
-
-    desc = channel["description"] or "🌟 Exclusive VIP Access • Daily Premium Content, Media & Updates 🚀"
-    if channel["price_inr"] <= 0:
-        status_line = "🎁 <b>Access Fee:</b> <b>100% Free Channel (0 Stars)</b>"
-        action_btn = InlineKeyboardButton("🎁 Claim Free Instant Access 🚀", callback_data=f"buy:{channel_id}")
-    else:
-        status_line = f"⭐ <b>Access Fee:</b> <b>{format_stars(channel['price_inr'])}</b> <i>(One-time payment)</i>"
-        action_btn = InlineKeyboardButton(
-            f"⭐ Pay {format_stars(channel['price_inr'], with_emoji=False)} Now 🚀",
-            callback_data=f"buy:{channel_id}",
-        )
-
-    text = (
-        f"<blockquote><b>👑 {channel['name']}</b></blockquote>\n"
-        f"<blockquote>📖 <b>Description & Perks:</b>\n"
-        f"<i>{desc}</i>\n\n"
-        f"💎 <b>Key Highlights:</b>\n"
-        f"• 🚀 <i>Instant 1-Click Access</i>\n"
-        f"• 🔒 <i>Private, Verified & Safe Content</i>\n"
-        f"• ⚡ <i>Zero Waiting Time • Auto-Processed</i>\n"
-        f"──────────────────────────\n"
-        f"{status_line}</blockquote>\n"
-        f"<blockquote>⚠️ <b>ONE-TIME LINK — NO BACKUP AVAILABLE</b>\n"
-        f"──────────────────────────\n"
-        f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
+    photos, videos = inspector.parse_counts_from_media_text(row_get(channel, "media_counts") or "")
+    await _deliver_channel_shortener_links(
+        update,
+        ctx,
+        channel_name=channel["name"],
+        link=channel["link"],
+        videos=videos,
+        photos=photos,
+        existing_vplink=row_get(channel, "vplink_url") or "",
+        existing_arolink=row_get(channel, "arolink_url") or "",
+        channel_id=channel_id,
+        edit_query=query,
     )
-
-    keyboard = InlineKeyboardMarkup([
-        [action_btn],
-        [InlineKeyboardButton("« Back to Channels", callback_data="back_menu")],
-    ])
-
-    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 
 async def cb_get_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-    channel_id = int(query.data.split(":")[1])
-    user_id = query.from_user.id
-
-    if not await db_has_access(user_id, channel_id):
-        await query.answer("❌ You don't have access. Please purchase first.", show_alert=True)
-        return
-
-    channel = await db_get_channel(channel_id)
-    await send_protected_channel_link(ctx.bot, user_id, channel)
+    await cb_view_channel(update, ctx)
 
 
 async def cb_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    await query.answer()
-    channel_id = int(query.data.split(":")[1])
-    user_id = query.from_user.id
-    unjoined, channel, already = await asyncio.gather(
-        get_unjoined_mandatory_channels(ctx.bot, user_id),
-        db_get_channel(channel_id),
-        db_has_access(user_id, channel_id),
-    )
-    if unjoined:
-        await send_mandatory_channels_prompt(query, ctx, unjoined, f"c_{channel_id}")
-        return
-
-    if not channel or not row_get(channel, "is_active", 1):
-        await query.edit_message_text("❌ This channel is no longer available.")
-        return
-
-    if already:
-        await send_protected_channel_link(ctx.bot, user_id, channel)
-        return
-
-    price = channel["price_inr"]
-    if price <= 0:
-        await asyncio.to_thread(db.grant_free_access, DB_PATH, user_id, channel_id)
-        await query.answer("🎉 Free access granted!", show_alert=True)
-        try:
-            await query.edit_message_text(
-                f"🎉 <b>Instant Free Access Granted to {channel['name']}!</b>\n\n"
-                f"Your private access link has been delivered to your chat below. 🚀",
-                parse_mode=ParseMode.HTML,
-            )
-        except Exception:
-            pass
-        await send_protected_channel_link(ctx.bot, user_id, channel)
-        return
-
-    # Send Telegram Stars checkout card and delete the previous menu message once sent
-    chat_id = query.message.chat_id if query.message else user_id
-    delete_msg_id = query.message.message_id if query.message else None
-    asyncio.create_task(
-        _background_send_stars_invoice(
-            bot=ctx.bot,
-            user_id=user_id,
-            chat_id=chat_id,
-            channel_id=channel_id,
-            channel_name=channel["name"],
-            price=price,
-            delete_msg_id=delete_msg_id,
-        )
-    )
-
-
-async def cb_verify_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Prompt user to enter their Telegram Star Charge ID or Order Ref ID."""
-    query = update.callback_query
-    await query.answer()
-    parts = query.data.split(":")
-    channel_id = int(parts[1])
-    order_id = parts[2]
-
-    ctx.user_data["verify_channel_id"] = channel_id
-    ctx.user_data["verify_order_id"] = order_id
-
-    await query.message.reply_text(
-        "🔍 <b>Manual Telegram Stars Verification</b>\n\n"
-        "Please send your <b>Telegram Star Charge ID</b> or <b>Order Ref ID</b>.\n"
-        "You can find your receipt in Telegram Settings → My Stars.\n\n"
-        "Type /cancel to abort.",
-        parse_mode=ParseMode.HTML,
-    )
-    return VERIFY_ID
-
-
-async def handle_verify_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Receive Star Charge ID or Order Ref, verify against wallet ledger, and grant access."""
-    ref_input = update.message.text.strip()
-    user_id = update.effective_user.id
-    channel_id = ctx.user_data.get("verify_channel_id")
-    order_id = ctx.user_data.get("verify_order_id")
-
-    if not channel_id or not order_id:
-        await update.message.reply_text("❌ Session expired. Please start from /menu.")
-        return ConversationHandler.END
-
-    await update.message.reply_text("⏳ Verifying your Telegram Stars payment…")
-
-    try:
-        wallet = get_stars_wallet()
-        tx = await wallet.find_star_payment(ref_input, full_scan_if_missing=True)
-        if not tx:
-            tx = await wallet.find_star_payment(order_id, full_scan_if_missing=True)
-
-        if not tx:
-            await update.message.reply_text(
-                "⚠️ No matching Telegram Stars payment found yet.\n"
-                "Please double-check the Charge ID or try again in a few seconds.",
-                parse_mode=ParseMode.HTML,
-            )
-            return VERIFY_ID
-
-        tx_order_id = tx.get("order_id") or ""
-        tx_uid = tx.get("user_id")
-        if tx_order_id and tx_order_id != order_id:
-            await update.message.reply_text(
-                "❌ That Star payment does not match this order. Please send the correct ID."
-            )
-            return VERIFY_ID
-        if tx_uid and int(tx_uid) != int(user_id):
-            await update.message.reply_text(
-                "❌ That Star payment belongs to a different Telegram account."
-            )
-            return VERIFY_ID
-
-        await process_successful_payment(
-            ctx.bot,
-            order_id,
-            tx.get("charge_id") or ref_input,
-            float(tx.get("amount") or 0) or None,
-            "Telegram Stars (Manual Verify)",
-        )
-        ctx.user_data.clear()
-        return ConversationHandler.END
-
-    except Exception as exc:
-        logger.error("Stars verification error: %s", exc)
-        await update.message.reply_text(
-            "❌ Could not verify payment right now. Please try again or contact support."
-        )
-        return VERIFY_ID
+    await cb_view_channel(update, ctx)
 
 
 async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4363,7 +4276,7 @@ async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return await send_mandatory_channels_prompt(query, ctx, unjoined, "menu")
 
     channels = get_active_channels_cached()
-    sort_by = ctx.user_data.get("menu_sort", "price_asc") if ctx.user_data is not None else "price_asc"
+    sort_by = ctx.user_data.get("menu_sort", "videos_desc") if ctx.user_data is not None else "videos_desc"
     page = ctx.user_data.get("menu_page", 0) if ctx.user_data is not None else 0
     if channels:
         total_pages = max(1, (len(channels) + MENU_PAGE_SIZE - 1) // MENU_PAGE_SIZE)
@@ -4376,8 +4289,6 @@ async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         text = "😔 No channels available right now."
         markup = None
 
-    # Only edit in-place if the source message actually has text (avoids wasted
-    # 400 BadRequest "There is no text in the message to edit" on QR/photo messages).
     if query.message and query.message.text:
         try:
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -4394,22 +4305,17 @@ async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cb_menu_sort(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle sorting the /menu channel list by price (Low -> High or High -> Low)."""
+    """Handle sorting the /menu channel list (Most Videos vs Latest Added)."""
     query = update.callback_query
-    sort_mode = query.data.split(":", 1)[1] if ":" in query.data else "price_asc"
-    current_sort = ctx.user_data.get("menu_sort", "price_asc") if ctx.user_data is not None else "price_asc"
-    if sort_mode == current_sort:
-        sort_mode = "default"
+    sort_mode = query.data.split(":", 1)[1] if ":" in query.data else "videos_desc"
     if ctx.user_data is not None:
         ctx.user_data["menu_sort"] = sort_mode
         ctx.user_data["menu_page"] = 0
 
-    if sort_mode == "price_asc":
-        await query.answer("💰 Sorted by Price: Low ➔ High")
-    elif sort_mode == "price_desc":
-        await query.answer("💎 Sorted by Price: High ➔ Low")
+    if sort_mode == "newest":
+        await query.answer("🆕 Sorted by Latest Added")
     else:
-        await query.answer("📋 Restored Default Order")
+        await query.answer("🎬 Sorted by Most Videos")
 
     channels = get_active_channels_cached()
     if not channels:
@@ -4441,7 +4347,7 @@ async def cb_menu_page(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     total_pages = max(1, (len(channels) + MENU_PAGE_SIZE - 1) // MENU_PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
-    sort_by = ctx.user_data.get("menu_sort", "price_asc") if ctx.user_data is not None else "price_asc"
+    sort_by = ctx.user_data.get("menu_sort", "videos_desc") if ctx.user_data is not None else "videos_desc"
     if ctx.user_data is not None:
         ctx.user_data["menu_page"] = page
 
@@ -4517,43 +4423,21 @@ async def ac_get_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return AC_LINK
 
     ctx.user_data["ac_link"] = link
+    ctx.user_data["ac_price"] = 0.0
+    name = ctx.user_data.get("ac_name", "this channel")
+    ctx.user_data["ac_desc"] = (
+        f"🌟 Exclusive VIP Access to <b>{name}</b>!\n"
+        f"🔗 Get final channel link via VPLinks &amp; AroLinks"
+    )
     await update.message.reply_text(
-        "Step 3/3 — Enter the <b>price in ⭐ Telegram Stars</b> (whole number, e.g. <code>15</code>):",
+        "🛡️ <b>Optional: Channel Chat ID</b> (or type <code>skip</code> to finish right now):",
         parse_mode=ParseMode.HTML,
     )
-    return AC_PRICE
+    return AC_CHAT_ID
 
 
 async def ac_get_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    try:
-        raw = re.sub(r"[⭐₹,\s]|stars?|xtr", "", update.message.text.strip(), flags=re.IGNORECASE)
-        price_val = float(raw)
-        if price_val <= 0:
-            raise ValueError
-        price = float(pay.normalize_stars_amount(price_val))
-    except ValueError:
-        await update.message.reply_text("⚠️ Please enter a valid positive whole number of Telegram Stars (e.g. <code>15</code>).", parse_mode=ParseMode.HTML)
-        return AC_PRICE
-    ctx.user_data["ac_price"] = price
-
-    # Auto-generate description with emojis from channel name — no description asked to admin!
-    name = ctx.user_data.get("ac_name", "this channel")
-    auto_desc = (
-        f"🌟 Exclusive VIP Access to <b>{name}</b>!\n"
-        f"📲 Premium content • Daily updates • Members-only posts\n"
-        f"🔒 Private • Verified • Instant auto-approved access"
-    )
-    ctx.user_data["ac_desc"] = auto_desc
-
-    await update.message.reply_text(
-        f"✅ Description auto-generated with emojis:\n<i>{auto_desc}</i>\n\n"
-        "🛡️ <b>Anti-Leak Protection (Optional):</b>\n"
-        "Enter the <b>Channel Chat ID</b> (e.g. <code>-1001234567890</code>):\n\n"
-        "<i>Adding this lets the bot issue Join-Request verification links so only paying users get in! "
-        "Type <code>skip</code> to use the standard invite link directly.</i>\n\n"
-        "💡 <i>Tip: Forward any message from the private channel here, or use /getid.</i>",
-        parse_mode=ParseMode.HTML,
-    )
+    ctx.user_data["ac_price"] = 0.0
     return AC_CHAT_ID
 
 
@@ -4605,12 +4489,9 @@ def _build_edit_channel_card(channel) -> tuple[str, InlineKeyboardMarkup]:
     channel_id = channel["id"]
     safe_name = html.escape((channel["name"] or f"Channel #{channel_id}").strip())
     safe_link = html.escape((channel["link"] or "").strip())
-    price_val = float(row_get(channel, "price_inr", 0) or 0)
-    price_str = format_stars(price_val)
     buttons = [
         [InlineKeyboardButton("📛 Name",             callback_data="edit_field:name")],
         [InlineKeyboardButton("🔗 Link",             callback_data="edit_field:link")],
-        [InlineKeyboardButton("⭐ Price (Stars)",    callback_data="edit_field:price_inr")],
         [InlineKeyboardButton("📝 Description",      callback_data="edit_field:description")],
         [InlineKeyboardButton("🛡️ Chat ID",          callback_data="edit_field:chat_id")],
     ]
@@ -4620,7 +4501,7 @@ def _build_edit_channel_card(channel) -> tuple[str, InlineKeyboardMarkup]:
         ])
     else:
         buttons.append([
-            InlineKeyboardButton("📢 Repost to Main Channel (Keep Buyers)", callback_data="edit_field:repost_main")
+            InlineKeyboardButton("📢 Repost to Main Channel", callback_data="edit_field:repost_main")
         ])
         buttons.append([
             InlineKeyboardButton("🔴 Deactivate", callback_data="edit_field:toggle_active")
@@ -4629,7 +4510,7 @@ def _build_edit_channel_card(channel) -> tuple[str, InlineKeyboardMarkup]:
     status_str = "✅ Active" if channel["is_active"] else "❌ Inactive"
     text = (
         f"✏️ <b>Editing Channel:</b> <b>{safe_name}</b> (<code>#{channel_id}</code>)\n"
-        f"• <b>Channel ID:</b> <code>#{channel_id}</code> • <b>Price:</b> {price_str} • {status_str}\n"
+        f"• <b>Channel ID:</b> <code>#{channel_id}</code> • {status_str}\n"
         f"• <b>Link:</b> <code>{safe_link}</code>\n\n"
         f"What do you want to change?"
     )
@@ -4726,8 +4607,7 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"✅ <b>{safe_ch_name}</b> (<code>#{channel_id}</code>) Activated &amp; Posted to Main Channel!\n\n"
                 f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
                 f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                f"• <b>Previous Buyers:</b> Kept! (They directly receive the channel link — no Stars payment)\n"
-                f"• <b>New Users:</b> Shown Telegram Stars checkout to purchase",
+                f"• <b>Link Delivery:</b> VPLinks + AroLinks enabled inside bot",
                 parse_mode=ParseMode.HTML,
             )
             ctx.user_data.clear()
@@ -4755,8 +4635,7 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     labels = {
         "name": "new name",
-        "link": "new invite link (will also reactivate & repost if inactive)",
-        "price_inr": "new price in ⭐ Telegram Stars (whole number, or 0 for FREE)",
+        "link": "new invite link (will refresh VPLinks & AroLinks automatically)",
         "description": "new description",
         "chat_id": "Channel Chat ID (e.g. -1001234567890 or type 'none' to remove)",
     }
@@ -4809,8 +4688,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"🎉 <b>Post Published to Main Channel!</b>\n\n"
                 f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
                 f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                f"• <b>Previous Buyers:</b> Kept! (Direct link sent — no Stars payment)\n"
-                f"• <b>New Users:</b> Shown Telegram Stars checkout to purchase",
+                f"• <b>Link Delivery:</b> VPLinks + AroLinks enabled inside bot",
                 parse_mode=ParseMode.HTML,
             )
         else:
@@ -4823,17 +4701,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     value = msg.text.strip()
 
-    if field == "price_inr":
-        try:
-            clean_val = re.sub(r"[⭐₹,\s]|stars?|xtr", "", value, flags=re.IGNORECASE)
-            parsed = float(clean_val)
-            if parsed < 0:
-                raise ValueError
-            value = 0.0 if parsed == 0 else float(pay.normalize_stars_amount(parsed))
-        except ValueError:
-            await update.message.reply_text("⚠️ Enter a valid whole number of Stars (or 0 for FREE).")
-            return EC_VALUE
-    elif field == "chat_id":
+    if field == "chat_id":
         if value.lower() in ("none", "clear", "skip"):
             value = None
 
@@ -4841,7 +4709,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     was_inactive = was_channel and not was_channel["is_active"]
 
     if field == "link":
-        db.update_channel(DB_PATH, channel_id, link=value, is_active=1)
+        db.update_channel(DB_PATH, channel_id, link=value, is_active=1, vplink_url="", arolink_url="")
         invalidate_channel_cache()
         updated_ch = db.get_channel(DB_PATH, channel_id) or was_channel
         safe_ch_name = html.escape((updated_ch["name"] if updated_ch else f"Channel #{channel_id}") or f"Channel #{channel_id}")
@@ -4853,7 +4721,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                     f"✅ <b>Link updated, channel reactivated, and post re-published to Main Channel!</b>\n\n"
                     f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
                     f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                    f"• <b>Previous Buyers:</b> Kept! (No Stars payment shown to existing buyers)",
+                    f"• <b>Shorteners:</b> VPLinks &amp; AroLinks refreshed",
                     parse_mode=ParseMode.HTML,
                 )
                 return ConversationHandler.END
@@ -4918,7 +4786,7 @@ async def cmd_reactivate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
             st_tag = "🔴" if not is_act else "⚠️"
             buttons.append([
                 InlineKeyboardButton(
-                    f"{st_tag} {img_tag} Reactivate & Repost: {c['name']} ({format_stars(c['price_inr'])})",
+                    f"{st_tag} {img_tag} Reactivate & Repost: {c['name']}",
                     callback_data=f"reactivate_ch:{c['id']}",
                 )
             ])
@@ -4927,16 +4795,15 @@ async def cmd_reactivate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         img_tag = "🖼️" if has_img else "📝"
         buttons.append([
             InlineKeyboardButton(
-                f"✅ {img_tag} Repost Again: {c['name']} ({format_stars(c['price_inr'])})",
+                f"✅ {img_tag} Repost Again: {c['name']}",
                 callback_data=f"reactivate_ch:{c['id']}",
             )
         ])
 
     await update.message.reply_text(
-        "🔄 <b>Reactivate & Repost Channels to Main Channel</b>\n\n"
-        "• Tap any channel below to <b>reactivate it and re-send its post (with original image & price)</b> to the Main Channel.\n"
-        "• <b>Previous Buyers Protected:</b> Users who already bought that channel will <b>directly receive the channel link</b> (no Stars payment).\n"
-        "• <b>New Users:</b> Will receive a Telegram Stars checkout button to purchase.\n\n"
+        "🔄 <b>Reactivate &amp; Repost Channels to Main Channel</b>\n\n"
+        "• Tap any channel below to <b>reactivate it and re-send its post</b> to the Main Channel.\n"
+        "• Users tap <b>Get Channel Link</b> to receive both <b>VPLinks</b> and <b>AroLinks</b> buttons inside the bot.\n\n"
         f"📊 <b>Channels missing a Main Channel post:</b> <code>{len(needs_repost)}</code>",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
@@ -5032,8 +4899,7 @@ async def cb_reactivate_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             f"• <b>Channel ID:</b> <code>#{channel_id}</code>\n"
             f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
             f"• <b>/menu Status:</b> 🟢 Active\n"
-            f"• <b>Previous Buyers:</b> Protected! (They directly get the channel link — no Stars payment)\n"
-            f"• <b>New Users:</b> Shown Telegram Stars checkout to purchase"
+            f"• <b>Shorteners:</b> VPLinks + AroLinks enabled inside bot"
         )
         result_markup = None
     elif info == "NEED_MEDIA":
@@ -5174,8 +5040,7 @@ async def cmd_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         cid_info = f"<code>{c['chat_id']}</code> (Join-Request Protected 🛡️)" if has_cid else "Not set (Static link)"
         entry = (
             f"\n<b>[{c['id']}] {html.escape(c['name'] or '')}</b> — {status}\n"
-            f"   {format_stars(c['price_inr'])} | 📅 {c['created_at'][:10]}\n"
-            f"   🛡️ Chat ID: {cid_info}\n"
+            f"   📅 {c['created_at'][:10]} | 📊 {html.escape(str(row_get(c, 'media_counts') or 'N/A'))}\n"
             f"   🔗 {html.escape(c['link'] or '')}\n"
         )
         if len(current) + len(entry) > 3800:
@@ -5276,74 +5141,30 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update.effective_user.id):
         return
     stats = await asyncio.to_thread(db.get_stats, DB_PATH)
-
-    wallet_line = ""
-    try:
-        wallet = get_stars_wallet()
-        if wallet.configured:
-            bal = await asyncio.wait_for(wallet.get_my_star_balance(), timeout=4.0)
-            if bal is not None:
-                wallet_line = (
-                    f"🏦 Stars Wallet (@{html.escape(wallet.username)}): "
-                    f"<b>{format_stars(bal['amount'], free_label='⭐ 0 Stars')}</b>\n"
-                )
-    except Exception as exc:
-        logger.debug("Could not fetch live Stars wallet balance for /stats: %s", exc)
+    q_counts = await asyncio.to_thread(db.get_queue_counts, DB_PATH)
+    interval_min = get_auto_post_interval_minutes()
+    auto_state = "🟢 ON" if is_auto_post_enabled() else "⏸️ PAUSED"
+    shortener = get_shortener()
+    vp_ok = "✅" if shortener.vplink_configured else "❌"
+    ar_ok = "✅" if shortener.arolink_configured else "❌"
+    tg_mode = "✅ Telethon Active" if inspector.is_telethon_configured() else "⚠️ Web-only fallback"
 
     summary_text = (
-        "<blockquote><b>📊 Bot Statistics</b></blockquote>\n"
+        "<blockquote><b>📊 Bot &amp; Queue Statistics</b></blockquote>\n"
         "<blockquote>"
         f"👥 Total Users:      <b>{stats['total_users']}</b>\n"
         f"✅ Active Users:     <b>{stats['active_users']}</b>\n"
         f"📌 Total Channels:   <b>{stats['total_channels']}</b>\n"
         f"🟢 Active Channels:  <b>{stats['active_channels']}</b></blockquote>\n"
-        "<blockquote>"
-        f"⭐ Total Revenue:    <b>{format_stars(stats['total_revenue'], free_label='⭐ 0 Stars')}</b>\n"
-        f"{wallet_line}"
-        f"✅ Paid Txns:        <b>{stats['total_paid_txns']}</b>\n"
-        f"⏳ Pending Payments: <b>{stats['pending_payments']}</b></blockquote>"
+        "<blockquote><b>📋 Batch Link Queue (/add_links):</b>\n"
+        f"⏳ Pending Links:    <b>{q_counts['pending']}</b>\n"
+        f"✅ Posted Links:     <b>{q_counts['posted']}</b>\n"
+        f"❌ Expired Links:    <b>{q_counts['expired']}</b>\n"
+        f"⏱️ Auto-Poster:      <b>{auto_state}</b> (Every <b>{interval_min} min</b>)\n"
+        f"🔗 Shorteners:       VPLinks {vp_ok} • AroLinks {ar_ok}\n"
+        f"🔍 Inspector:        {tg_mode}</blockquote>"
     )
-
-    breakdown = stats.get("channel_breakdown") or []
-    paid_channels = [ch for ch in breakdown if (ch.get("sales") or 0) > 0 or (ch.get("revenue") or 0) > 0]
-    zero_sales_count = len(breakdown) - len(paid_channels)
-
-    if not paid_channels:
-        footer = (
-            f"\n<blockquote><b>Per Channel Revenue:</b>\n"
-            f"  None yet ({len(breakdown)} channel(s) with 0 sales)</blockquote>"
-        )
-        await update.message.reply_text(summary_text + footer, parse_mode=ParseMode.HTML)
-        return
-
-    entry_lines: list[str] = []
-    for ch in paid_channels:
-        cid = ch.get("id")
-        id_tag = f"<code>#{cid}</code> " if cid is not None else ""
-        dot = "🟢" if ch.get("is_active", 1) else "🔴"
-        safe_name = html.escape(str(ch.get("name") or f"Channel #{cid}"))
-        entry_lines.append(
-            f"\u200e{dot} {id_tag}<b>\u2066{safe_name}\u2069\u200e</b> — "
-            f"{int(ch['sales'])} sales | <b>{format_stars(ch['revenue'], free_label='⭐ 0 Stars')}</b>"
-        )
-    if zero_sales_count > 0:
-        entry_lines.append(f"\n<i>ℹ️ +{zero_sales_count} other channel(s) with 0 sales</i>")
-
-    # Pack safely under Telegram's 4096-character limit (chunking into multiple messages if needed)
-    header_prefix = f"{summary_text}\n<blockquote><b>Per Channel Revenue ({len(paid_channels)} with sales):</b>\n"
-    chunks: list[str] = []
-    cur = header_prefix
-    for line in entry_lines:
-        addition = ("\n" if not cur.endswith("\n") else "") + line
-        if len(cur) + len(addition) + len("</blockquote>") > 3800:
-            chunks.append(cur + "</blockquote>")
-            cur = "<blockquote><b>Per Channel Revenue (cont.):</b>\n" + line
-        else:
-            cur += addition
-    chunks.append(cur + "</blockquote>")
-
-    for chunk in chunks:
-        await update.message.reply_text(chunk, parse_mode=ParseMode.HTML)
+    await update.message.reply_text(summary_text, parse_mode=ParseMode.HTML)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -5371,246 +5192,6 @@ async def cmd_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             f"• <code>{r['user_id']}</code> {name} ({uname}){banned} — {r['joined_at'][:10]}"
         )
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# ADMIN — PAYMENTS
-# ──────────────────────────────────────────────────────────────────────────────
-
-async def cmd_payments(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_admin(update.effective_user.id):
-        return
-    args = ctx.args  # /payments <channel_id>
-    if not args:
-        await update.message.reply_text("Usage: /payments <channel_id>\nUse /channels to get channel IDs.")
-        return
-    try:
-        channel_id = int(args[0])
-    except ValueError:
-        await update.message.reply_text("❌ Invalid channel_id.")
-        return
-
-    rows = db.get_payments_for_channel(DB_PATH, channel_id)
-    channel = db.get_channel(DB_PATH, channel_id)
-    if not rows:
-        await update.message.reply_text(f"No paid transactions for channel {channel_id}.")
-        return
-
-    lines = [f"⭐ <b>Star Payments for {html.escape(channel['name']) if channel else channel_id}</b>\n"]
-    for r in rows:
-        uname = format_user_display(r["username"], fallback=r["first_name"] or "—")
-        lines.append(
-            f"• <code>{r['user_id']}</code> ({html.escape(uname)})\n"
-            f"  {format_stars(r['amount_inr'], free_label='⭐ 0 Stars')} | {r['paid_at'][:10] if r['paid_at'] else 'N/A'}\n"
-            f"  <code>{html.escape(str(r['razorpay_payment_id'] or 'N/A'))}</code>"
-        )
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
-
-
-async def cmd_wallet(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin command: inspect the Telegram Stars Wallet Bot balance & recent incoming Star payments."""
-    if not is_admin(update.effective_user.id):
-        return
-
-    wallet = get_stars_wallet()
-    if not wallet.configured:
-        await update.message.reply_text(
-            "❌ <code>STARS_WALLET_BOT_TOKEN</code> is not configured in <code>.env</code>.",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    try:
-        me_task = wallet.get_me()
-        bal_task = wallet.get_my_star_balance()
-        tx_task = wallet.get_recent_incoming_transactions(tail_window=100)
-        me, bal, recent_txs = await asyncio.gather(me_task, bal_task, tx_task, return_exceptions=True)
-
-        wallet_uname = (
-            me.get("username", wallet.username)
-            if isinstance(me, dict)
-            else (wallet.username or STARS_WALLET_BOT_USERNAME)
-        )
-        wallet_id = me.get("id", wallet.bot_id) if isinstance(me, dict) else wallet.bot_id
-
-        if isinstance(bal, dict):
-            bal_str = format_stars(bal.get("amount", 0), free_label="⭐ 0 Stars")
-        else:
-            bal_str = "Unavailable"
-
-        lines = [
-            f"<blockquote><b>🏦 Telegram Stars Wallet (@{html.escape(str(wallet_uname))})</b></blockquote>",
-            "<blockquote>"
-            f"🤖 <b>Wallet Bot:</b> @{html.escape(str(wallet_uname))} (<code>{wallet_id}</code>)\n"
-            f"⭐ <b>Live Balance:</b> <b>{bal_str}</b>\n"
-            f"🔗 <b>Mode:</b> {'Dedicated Wallet Bot ✅' if is_dedicated_stars_wallet() else 'Main Bot Fallback ⚠️'}</blockquote>",
-        ]
-
-        if isinstance(recent_txs, list) and recent_txs:
-            lines.append("<blockquote><b>💫 Recent Incoming Star Payments (Last 10):</b>")
-            for tx in recent_txs[:10]:
-                ts = (
-                    datetime.fromtimestamp(tx["date"]).strftime("%Y-%m-%d %H:%M")
-                    if tx.get("date")
-                    else "N/A"
-                )
-                uname = f"@{tx['username']}" if tx.get("username") else (tx.get("first_name") or str(tx.get("user_id") or ""))
-                lines.append(
-                    f"• <b>{format_stars(tx['amount'])}</b> — {html.escape(uname)} ({ts})\n"
-                    f"  Order: <code>{html.escape(tx.get('order_id') or 'N/A')}</code> | ID: <code>{html.escape(tx.get('charge_id') or 'N/A')}</code>"
-                )
-            lines[-1] += "</blockquote>"
-        else:
-            lines.append("<blockquote><i>No incoming Star transactions recorded on this wallet yet.</i></blockquote>")
-
-        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
-    except Exception as exc:
-        logger.error("Error in cmd_wallet: %s", exc)
-        await update.message.reply_text(
-            f"❌ Could not query Stars wallet: <code>{html.escape(str(exc))}</code>",
-            parse_mode=ParseMode.HTML,
-        )
-
-
-async def cmd_check_payment(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin command: diagnose and check status of any Telegram Stars Order Ref or Charge ID."""
-    if not is_admin(update.effective_user.id):
-        return
-
-    args = ctx.args
-    if not args:
-        await reply_or_send_text(
-            update, ctx,
-            "🔍 <b>Telegram Stars Payment Diagnosis / Lookup</b>\n\n"
-            "Usage: <code>/check &lt;Order_Ref_or_Star_Charge_ID&gt;</code>\n\n"
-            "Examples:\n"
-            "• <code>/check st_135_1795324000_a1b2c3</code>\n"
-            "• <code>/check stxXXXXXXXXXXXXXXXX</code>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    ref_id = args[0].strip()
-    payment = await asyncio.to_thread(db.find_payment, DB_PATH, ref_id)
-
-    live_status = "Unpaid (No matching Stars transaction found)"
-    live_amount = None
-    live_pay_id = None
-    live_method = None
-    paid_timestamp = None
-    live_paid = False
-
-    wallet = get_stars_wallet()
-    try:
-        search_keys = [ref_id]
-        if payment and payment["razorpay_order_id"] and payment["razorpay_order_id"] not in search_keys:
-            search_keys.append(payment["razorpay_order_id"])
-
-        matched_tx = None
-        for key in search_keys:
-            matched_tx = await wallet.find_star_payment(key, full_scan_if_missing=True)
-            if matched_tx:
-                break
-
-        if matched_tx:
-            live_paid = True
-            live_status = "PAID (Confirmed in Telegram Stars Wallet)"
-            live_amount = float(matched_tx.get("amount") or 0)
-            live_pay_id = matched_tx.get("charge_id")
-            live_method = f"Telegram Stars (@{wallet.username})"
-            if matched_tx.get("date"):
-                paid_timestamp = datetime.fromtimestamp(matched_tx["date"]).strftime("%Y-%m-%d %H:%M:%S")
-            if not payment and matched_tx.get("order_id"):
-                payment = await asyncio.to_thread(db.find_payment, DB_PATH, matched_tx["order_id"])
-    except Exception as exc:
-        logger.warning("Error fetching live Stars payment for %s: %s", ref_id, exc)
-        live_status = f"Stars API error: {exc}"
-
-    user_str = "Not linked"
-    channel_str = "Unknown"
-    db_status = "Not in database"
-    price_str = format_stars(live_amount, free_label="N/A") if live_amount else "N/A"
-
-    if payment:
-        uid = payment["user_id"]
-        user = db.get_user(DB_PATH, uid)
-        uname = format_user_display(user['username'], fallback="None") if user else "None"
-        name = f"{user['first_name']} {user['last_name']}".strip() if user else ""
-        user_str = f"<code>{uid}</code> ({html.escape(uname)} - {html.escape(name)})"
-        channel = db.get_channel(DB_PATH, payment["channel_id"])
-        channel_str = (
-            f"{html.escape(channel['name'])} (<code>#{payment['channel_id']}</code>)"
-            if channel
-            else f"Channel #{payment['channel_id']}"
-        )
-        db_status = payment["status"].upper()
-        price_str = format_stars(payment["amount_inr"], free_label="⭐ 0 Stars")
-
-        # If live Telegram Stars ledger shows paid but DB was pending, auto-approve & deliver!
-        if payment["status"] != "paid" and live_paid:
-            await process_successful_payment(
-                ctx.bot,
-                payment["razorpay_order_id"],
-                live_pay_id or f"star_{ref_id}",
-                live_amount if live_amount else payment["amount_inr"],
-                live_method or "Telegram Stars",
-            )
-            db_status = "PAID (Auto-Approved & Delivered!)"
-
-    status_icon = "✅" if (db_status.startswith("PAID") or live_paid) else "⏳"
-
-    lines = [
-        f"{status_icon} <b>Telegram Stars Payment Diagnosis</b>\n",
-        f"🧾 <b>Order / Ref ID:</b> <code>{html.escape(ref_id)}</code>",
-        f"👤 <b>User:</b> {user_str}",
-        f"🏆 <b>Channel:</b> {channel_str}",
-        f"⭐ <b>Amount:</b> {price_str}",
-        f"💾 <b>Database Status:</b> <code>{html.escape(db_status)}</code>",
-        f"🌐 <b>Live Stars Wallet Status:</b> <b>{html.escape(live_status)}</b>",
-    ]
-    if live_pay_id:
-        lines.append(f"💫 <b>Star Charge ID:</b> <code>{html.escape(live_pay_id)}</code>")
-    if live_method:
-        lines.append(f"📲 <b>Method:</b> {html.escape(live_method)}")
-    if paid_timestamp:
-        lines.append(f"⏱️ <b>Paid At:</b> {paid_timestamp}")
-
-    buttons = []
-    if payment and payment["status"] != "paid" and not live_paid:
-        buttons.append([
-            InlineKeyboardButton("🚀 Force Approve & Deliver Link", callback_data=f"adm_force_pay:{payment['razorpay_order_id']}")
-        ])
-
-    markup = InlineKeyboardMarkup(buttons) if buttons else None
-    await reply_or_send_text(update, ctx, "\n".join(lines), reply_markup=markup, parse_mode=ParseMode.HTML)
-
-
-async def cb_adm_force_pay(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Callback when admin clicks 'Force Approve & Deliver Link'."""
-    query = update.callback_query
-    await query.answer()
-    if not is_admin(query.from_user.id):
-        return
-
-    order_id = query.data.split(":", 1)[1]
-    payment = db.get_payment_by_order(DB_PATH, order_id)
-    if not payment:
-        await query.answer("❌ Payment record not found.", show_alert=True)
-        return
-
-    await process_successful_payment(
-        ctx.bot,
-        order_id,
-        f"admin_manual_{int(time.time())}",
-        payment["amount_inr"],
-        "Admin Manual Approval",
-    )
-    await query.answer("🎉 Payment approved and link delivered!", show_alert=True)
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await reply_or_send_text(update, ctx, f"✅ <b>Order {order_id} has been manually approved and delivered to User {payment['user_id']}.</b>")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -5681,14 +5262,16 @@ async def cmd_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return ConversationHandler.END
 
     ctx.user_data.clear()
-    ctx.user_data["is_free"] = False
+    ctx.user_data["is_free"] = True
+    ctx.user_data["post_price"] = 0.0
+    ctx.user_data["post_cross_price"] = None
     await update.message.reply_text(
         "📢 <b>Create Channel Broadcast Post</b>\n\n"
-        "This wizard publishes an announcement to your <b>Main Channel</b> with an inline 'Get Instant Access' button.\n"
-        "Subscribers tap the button, pay via ⭐ Telegram Stars, and get instant access!\n\n"
-        "📸🎬 <b>Step 1/4:</b> Send a <b>Photo or Video</b> for the post.\n"
+        "This wizard publishes an announcement to your <b>Main Channel</b> with a <b>'Get Channel Link'</b> button.\n"
+        "When users tap it, the bot shows BOTH <b>VPLinks</b> and <b>AroLinks</b> buttons to unlock the final link!\n\n"
+        "📸🎬 <b>Step 1/3:</b> Send a <b>Photo or Video</b> for the post.\n"
         "(Or type <code>skip</code> if you want a text-only announcement.)\n\n"
-        "✨ <i>Post description and emojis will be generated automatically — no description needed!</i>\n"
+        "💡 <i>Tip: Use /add_links to batch-queue links for automatic 1-hour posting!</i>\n"
         "Type /cancel anytime to abort.",
         parse_mode=ParseMode.HTML,
     )
@@ -5878,32 +5461,17 @@ async def cb_post_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
             logger.debug("OCR task in cb_post_channel skipped: %s", exc)
 
     ctx.user_data["post_channel_id"] = channel_id
-    ctx.user_data["channel_default_price"] = channel["price_inr"]
-
-    if ctx.user_data.get("is_free"):
-        ctx.user_data["post_price"] = 0.0
-        ctx.user_data["post_cross_price"] = None
-        try:
-            await query.edit_message_text(
-                f"Selected Channel: <b>{channel['name']}</b> (FREE 🎁)\n\n"
-                f"Advancing to target main channel selection...",
-                parse_mode=ParseMode.HTML
-            )
-        except Exception:
-            pass
-        return await prompt_post_target(update, ctx)
-
-    await query.edit_message_text(
-        f"Selected Channel: <b>{html.escape(channel['name'])}</b>\n\n"
-        f"⭐ <b>Step 3/4: Post Pricing (Telegram Stars)</b>\n\n"
-        f"Channel default: <b>{format_stars(channel['price_inr'])}</b>\n"
-        f"Enter the <b>Selling Price (Stars)</b> and optional <b>Cross-mark Price</b>:\n"
-        f"• Example: <code>15 30</code> (Sells for ⭐ 15 Stars, crossed-out ⭐ 30 Stars)\n"
-        f"• Or single price: <code>{pay.normalize_stars_amount(channel['price_inr']) or 15}</code>\n"
-        f"• Type <code>skip</code> to use default price:",
-        parse_mode=ParseMode.HTML,
-    )
-    return POST_PRICE
+    ctx.user_data["post_price"] = 0.0
+    ctx.user_data["post_cross_price"] = None
+    try:
+        await query.edit_message_text(
+            f"Selected Channel: <b>{html.escape(channel['name'])}</b>\n\n"
+            f"Advancing to target main channel selection...",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
+    return await prompt_post_target(update, ctx)
 
 
 async def post_get_channel_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -5988,25 +5556,14 @@ async def post_get_channel_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         ctx.user_data["post_channel_id"] = channel_id
         ctx.user_data["channel_default_price"] = 0.0
 
-    if ctx.user_data.get("is_free"):
-        ctx.user_data["post_price"] = 0.0
-        ctx.user_data["post_cross_price"] = None
-        await update.message.reply_text(
-            f"✅ Free channel saved as <b>{channel_name}</b>!\n\n"
-            f"Advancing to target main channel selection...",
-            parse_mode=ParseMode.HTML,
-        )
-        return await prompt_post_target(update, ctx)
-
+    ctx.user_data["post_price"] = 0.0
+    ctx.user_data["post_cross_price"] = None
     await update.message.reply_text(
-        f"✅ Private link saved as <b>{html.escape(channel_name)}</b>!\n\n"
-        f"⭐ <b>Step 3/4: Post Pricing (Telegram Stars)</b>\n\n"
-        f"Enter the <b>Selling Price (Stars)</b> and optional <b>Cross-mark Price</b>:\n"
-        f"• Example: <code>15 30</code> (Sells for ⭐ 15 Stars, crossed-out ⭐ 30 Stars)\n"
-        f"• Or enter a single price: <code>25</code>",
+        f"✅ Channel saved as <b>{html.escape(channel_name)}</b>!\n\n"
+        f"Advancing to target main channel selection...",
         parse_mode=ParseMode.HTML,
     )
-    return POST_PRICE
+    return await prompt_post_target(update, ctx)
 
 
 async def prompt_post_target(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -6038,97 +5595,15 @@ async def prompt_post_target(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def post_get_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Receive price for post, supporting both single price or 'selling_price cross_price'."""
-    text = update.message.text.strip().lower()
-    default_price = ctx.user_data.get("channel_default_price", 0.0)
-
-    import re
-    numbers = re.findall(r"\d+(?:\.\d+)?", text)
-
-    if text in ("0", "free", "0 0") or (numbers and float(numbers[0]) == 0):
-        ctx.user_data["is_free"] = True
-        ctx.user_data["post_price"] = 0.0
-        ctx.user_data["post_cross_price"] = None
-        ctx.user_data["free_link_mode"] = "direct"
-        channel_id = ctx.user_data.get("post_channel_id")
-        if channel_id:
-            db.update_channel(DB_PATH, channel_id, price_inr=0.0)
-        await update.message.reply_text("🎁 <b>Free Post Selected!</b> Zero fee will be charged.", parse_mode=ParseMode.HTML)
-        return await prompt_post_target(update, ctx)
-
-    if text in ("skip", "/skip") and default_price > 0:
-        price = default_price
-        ctx.user_data["post_price"] = price
-        ctx.user_data["post_cross_price"] = None
-        return await prompt_post_target(update, ctx)
-
-    if len(numbers) >= 2:
-        # Both selling price and cross price entered together (e.g. "15 30")
-        try:
-            price = float(pay.normalize_stars_amount(float(numbers[0])))
-            cross_price = float(pay.normalize_stars_amount(float(numbers[1])))
-            if price <= 0 or cross_price <= 0:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("⚠️ Please enter valid positive whole numbers of Stars.")
-            return POST_PRICE
-
-        ctx.user_data["post_price"] = price
-        ctx.user_data["post_cross_price"] = cross_price
-
-        channel_id = ctx.user_data.get("post_channel_id")
-        if channel_id:
-            db.update_channel(DB_PATH, channel_id, price_inr=price)
-
-        return await prompt_post_target(update, ctx)
-
-    elif len(numbers) == 1:
-        try:
-            price = float(pay.normalize_stars_amount(float(numbers[0])))
-            if price <= 0:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("⚠️ Please enter a valid positive whole number of Stars.")
-            return POST_PRICE
-
-        ctx.user_data["post_price"] = price
-        channel_id = ctx.user_data.get("post_channel_id")
-        if channel_id:
-            db.update_channel(DB_PATH, channel_id, price_inr=price)
-
-        await update.message.reply_text(
-            f"⭐ Selling Price set to: <b>{format_stars(price)}</b>\n\n"
-            "✂️ <b>Cross-mark (Strikethrough / Original) Price in Stars:</b>\n"
-            "Enter the original Star price to display with a cross-mark (e.g. <code>30</code> or <code>50</code>):\n\n"
-            "<i>Send <code>skip</code> or <code>/skip</code> if you don't want any crossed-out price.</i>",
-            parse_mode=ParseMode.HTML,
-        )
-        return POST_CROSS_PRICE
-
-    else:
-        await update.message.reply_text(
-            "⚠️ Please enter a valid Star price (e.g. <code>15 30</code> or <code>25</code>).",
-            parse_mode=ParseMode.HTML,
-        )
-        return POST_PRICE
+    """Pricing step retired — all posts use VPLinks & AroLinks."""
+    ctx.user_data["post_price"] = 0.0
+    ctx.user_data["post_cross_price"] = None
+    return await prompt_post_target(update, ctx)
 
 
 async def post_get_cross_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Receive cross-mark price or skip."""
-    text = update.message.text.strip().lower()
-    if text in ("skip", "/skip", "none", "no"):
-        ctx.user_data["post_cross_price"] = None
-    else:
-        try:
-            clean = re.sub(r"[⭐₹,\s]|stars?|xtr", "", text, flags=re.IGNORECASE)
-            cross_price = float(pay.normalize_stars_amount(float(clean)))
-            if cross_price <= 0:
-                raise ValueError
-            ctx.user_data["post_cross_price"] = cross_price
-        except ValueError:
-            await update.message.reply_text("⚠️ Enter a valid whole number of Stars for cross-mark price (e.g. <code>30</code>), or send /skip:", parse_mode=ParseMode.HTML)
-            return POST_CROSS_PRICE
-
+    """Cross-price step retired — all posts use VPLinks & AroLinks."""
+    ctx.user_data["post_cross_price"] = None
     return await prompt_post_target(update, ctx)
 
 
@@ -6179,78 +5654,28 @@ async def render_post_preview(message, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     ch_name = channel["name"] if channel else "VIP Channel"
     safe_ch_name = html.escape(str(ch_name))
     ch_id_tag = f" (<code>#{ch_id}</code>)" if ch_id else ""
-    custom_text = ctx.user_data.get("post_text")
+    custom_text = ctx.user_data.get("post_text") or ""
 
-    if is_free:
-        if custom_text:
-            header_block = (
-                f"<blockquote><b>🎁 EXCLUSIVE FREE VIP CHANNEL ACCESS 🎁</b></blockquote>\n"
-                f"<blockquote>{custom_text}</blockquote>\n"
-            )
-        else:
-            header_block = f"<blockquote><b>🎁 EXCLUSIVE FREE VIP CHANNEL ACCESS 🎁</b></blockquote>\n"
-        price_line = "⭐ <b>Access Fee:</b> <b>FREE (0 Stars) 🎁</b>\n"
-        payment_mode_line = "⚡ <b>Instant Access:</b> Zero Payment • 100% Free Join"
-        action_line = "👇 <b>Tap the button below to join for free:</b>"
-
-        btn_url = channel["link"] if link_mode == "direct" else f"https://t.me/{bot_username}?start=free_{channel['id']}"
-        btn_label = "🚀 Join Free Channel Now 🔓" if link_mode == "direct" else "🎁 Claim Free Instant Access 🔓"
-        preview_kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(btn_label, url=btn_url)]
-        ])
-    else:
-        if custom_text:
-            header_block = (
-                f"<blockquote><b>🔥 EXCLUSIVE VIP CHANNEL ACCESS 🔥</b></blockquote>\n"
-                f"<blockquote>{custom_text}</blockquote>\n"
-            )
-        else:
-            header_block = f"<blockquote><b>🔥 EXCLUSIVE VIP CHANNEL ACCESS 🔥</b></blockquote>\n"
-
-        cross_price = ctx.user_data.get("post_cross_price")
-        if cross_price and cross_price > 0:
-            price_line = (
-                f"⭐ <b>Access Fee:</b> <b>{format_stars(price)}</b> "
-                f"<s>{format_stars(cross_price)}</s> <i>(Limited Time Offer)</i>\n"
-            )
-        else:
-            price_line = f"⭐ <b>Access Fee:</b> <b>{format_stars(price)}</b> <i>(Limited Time Offer)</i>\n"
-        payment_mode_line = "⭐ <b>Payment Mode:</b> Telegram Stars (Instant 1-Tap Checkout)"
-        action_line = "👇 <b>Tap the button below to unlock instant VIP access:</b>"
-
-        preview_kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(
-                f"⭐ Unlock Instant Access — {format_stars(price, with_emoji=False)} 🔓",
-                url=f"https://t.me/{bot_username}?start=preview",
-            )]
-        ])
-
-    preview_caption = (
-        f"{header_block}"
-        f"<blockquote><b>🌟 Channel:</b> <b>{safe_ch_name}</b>{ch_id_tag}\n"
-        f"──────────────────────────\n"
-        f"{price_line}"
-        f"{payment_mode_line}</blockquote>\n"
-        f"<blockquote>⚠️ <b>ONE-TIME LINK — NO BACKUP AVAILABLE</b></blockquote>\n\n"
-        f"{action_line}"
+    photos_val, videos_val = inspector.parse_counts_from_media_text(
+        (row_get(channel, "media_counts") if channel else "") or ""
     )
+    preview_caption = build_channel_post_caption(
+        ch_name,
+        videos_val,
+        photos_val,
+        custom_text=custom_text,
+    )
+    preview_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔗 Get Channel Link 🔓", url=f"https://t.me/{bot_username}?start=c_{ch_id}")]
+    ])
     if photo_file_id and len(preview_caption) > 1024:
         preview_caption = preview_caption[:1020] + "..."
 
     ctx.user_data["final_caption"] = preview_caption
-
-    if is_free:
-        mode_label = "Direct Channel Link" if link_mode == "direct" else "Bot Protected Link"
-        admin_controls = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🚀 Publish Free Post to Main Channel", callback_data="post_publish")],
-            [InlineKeyboardButton(f"🔘 Button Link: {mode_label} (Tap to Switch)", callback_data="post_toggle_mode")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="post_abort")],
-        ])
-    else:
-        admin_controls = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🚀 Publish to Main Channel", callback_data="post_publish")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="post_abort")],
-        ])
+    admin_controls = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚀 Publish to Main Channel", callback_data="post_publish")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="post_abort")],
+    ])
 
     chat_id = message.chat_id
     await ctx.bot.send_message(
@@ -6358,23 +5783,12 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
     )
 
     bot_username = BOT_USERNAME
-    if is_free:
-        if link_mode == "direct":
-            btn_text = "🚀 Join Free Channel Now 🔓"
-            btn_url = channel["link"]
-        else:
-            btn_text = "🎁 Claim Free Instant Access 🔓"
-            btn_url = f"https://t.me/{bot_username}?start=free_{post_id}"
-        channel_keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(btn_text, url=btn_url)]
-        ])
-    else:
-        channel_keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(
-                f"⭐ Unlock Instant Access — {format_stars(price, with_emoji=False)} 🔓",
-                url=f"https://t.me/{bot_username}?start=buy_{post_id}"
-            )]
-        ])
+    channel_keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "🔗 Get Channel Link 🔓",
+            url=f"https://t.me/{bot_username}?start=c_{channel_id}",
+        )]
+    ])
 
     # 2. Send to Channel (Telegram native channel identity)
     try:
@@ -6427,8 +5841,7 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
 
         db.update_post_msg_id(DB_PATH, post_id, msg.message_id)
 
-        price_display = "FREE (0 Stars) 🎁" if is_free else format_stars(price)
-        button_link_info = f"Direct Channel Link ({channel['link']})" if (is_free and link_mode == "direct") else f"https://t.me/{bot_username}?start={'free' if is_free else 'buy'}_{post_id}"
+        button_link_info = f"https://t.me/{bot_username}?start=c_{channel_id}"
 
         safe_pub_ch_name = html.escape(str(channel["name"] if channel else f"Channel #{channel_id}"))
         await query.edit_message_text(
@@ -6437,9 +5850,8 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
             f"📌 <b>Post ID:</b> <code>{post_id}</code>\n"
             f"📢 <b>Target Channel:</b> {html.escape(str(target))}\n"
             f"🔢 <b>Message ID:</b> <code>{msg.message_id}</code>\n"
-            f"💰 <b>Price:</b> {price_display}\n"
             f"🔗 <b>Button Link:</b> <code>{html.escape(button_link_info)}</code>\n\n"
-            f"✅ Subscribers can tap the button to join immediately!",
+            f"✅ Users tap the button to receive both VPLinks &amp; AroLinks inside the bot!",
             parse_mode=ParseMode.HTML,
         )
     except Exception as exc:
@@ -6484,8 +5896,8 @@ async def cmd_posts(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         safe_p_name = html.escape(str(p["channel_name"] or f"Channel #{p['channel_id']}"))
         lines.append(
             f"<b>[Post #{p['id']}] {safe_p_name}</b> (<code>#{p['channel_id']}</code>)\n"
-            f"  ⭐ Price: {format_stars(p['price_inr'])} | 📢 Target: <code>{html.escape(str(p['target_channel'] or ''))}</code>\n"
-            f"  📅 {p['created_at'][:16]} | 🔢 Msg ID: {p['channel_msg_id'] or 'N/A'}\n"
+            f"  📢 Target: <code>{html.escape(str(p['target_channel'] or ''))}</code> | "
+            f"📅 {p['created_at'][:16]} | 🔢 Msg ID: {p['channel_msg_id'] or 'N/A'}\n"
         )
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
@@ -6721,8 +6133,8 @@ async def backfill_channels_metadata_worker(bot, live_active_channels: Optional[
 
 
 async def post_init(app: Application) -> None:
-    """Start Telegram Stars wallet listener, backup reconciler, and set bot commands."""
-    global BOT_ID, BOT_USERNAME, STARS_WALLET_BOT_USERNAME
+    """Start hourly batch link queue auto-poster, channel link monitor, and set bot commands."""
+    global BOT_ID, BOT_USERNAME
     try:
         me = await app.bot.get_me()
         BOT_ID = me.id
@@ -6731,23 +6143,14 @@ async def post_init(app: Application) -> None:
     except Exception as exc:
         logger.warning("Could not refresh bot profile in post_init: %s", exc)
 
-    # 1. Start Dedicated Telegram Stars Wallet Bot listener (@Stars_wallet1_bot)
-    wallet = get_stars_wallet()
-    if is_dedicated_stars_wallet():
-        stars_wallet_task = asyncio.create_task(stars_wallet_polling_worker(app.bot))
-        app.bot_data["stars_wallet_task"] = stars_wallet_task
-        logger.info("Started dedicated Telegram Stars wallet bot listener (@%s).", STARS_WALLET_BOT_USERNAME)
-    else:
-        try:
-            wme = await wallet.get_me()
-            if wme and wme.get("username"):
-                STARS_WALLET_BOT_USERNAME = str(wme["username"]).lstrip("@")
-        except Exception:
-            pass
-        logger.warning(
-            "STARS_WALLET_BOT_TOKEN not set separately; handling Telegram Stars on main bot @%s.",
-            BOT_USERNAME,
-        )
+    # 1. Verify shortener & inspector config on startup
+    shortener = get_shortener()
+    logger.info(
+        "Shorteners ready — VPLinks: %s | AroLinks: %s | Telethon Inspector: %s",
+        "ON" if shortener.vplink_configured else "MISSING",
+        "ON" if shortener.arolink_configured else "MISSING",
+        "ON" if inspector.is_telethon_configured() else "web-fallback",
+    )
 
     # 2. Recover deleted post photo_file_ids & prune any expired/dead channels before serving /menu
     live_channels = None
@@ -6760,9 +6163,9 @@ async def post_init(app: Application) -> None:
     except Exception as exc:
         logger.warning("Could not run active channel verification in post_init: %s", exc)
 
-    # 3. Start backup Stars transaction reconciler, channel metadata backfill, and 10-minute link monitor job
-    poller_task = asyncio.create_task(poll_pending_payments(app.bot))
-    app.bot_data["poller_task"] = poller_task
+    # 3. Start hourly batch link auto-poster, metadata backfill, and 10-minute link monitor job
+    queue_poster_task = asyncio.create_task(hourly_link_queue_poster_worker(app.bot))
+    app.bot_data["queue_poster_task"] = queue_poster_task
     backfill_task = asyncio.create_task(backfill_channels_metadata_worker(app.bot, live_channels))
     app.bot_data["backfill_task"] = backfill_task
     monitor_task = asyncio.create_task(channel_link_monitor_worker(app.bot))
@@ -6772,31 +6175,30 @@ async def post_init(app: Application) -> None:
     user_cmds = [
         BotCommand("start", "Start the bot"),
         BotCommand("menu", "Browse available channels"),
-        BotCommand("mypurchases", "View your purchased channel links"),
         BotCommand("help", "Instructions & FAQ guide"),
     ]
     admin_cmds = user_cmds + [
-        BotCommand("post", "Create & broadcast paid post to Main Channel"),
-        BotCommand("postfree", "Create & broadcast FREE channel post (no payment)"),
-        BotCommand("reactivate", "Reactivate & repost deleted channels with original image"),
+        BotCommand("add_links", "Save a batch of channel links in DB queue (numbered)"),
+        BotCommand("queue", "View numbered link queue & hourly auto-poster controls"),
+        BotCommand("postnow", "Immediately inspect & post the next queued link"),
+        BotCommand("dellink", "Remove a numbered link from the queue"),
+        BotCommand("setinterval", "Set hourly auto-post interval in minutes (default 60)"),
+        BotCommand("post", "Manually create & broadcast a post to Main Channel"),
+        BotCommand("reactivate", "Reactivate & repost deleted channels"),
         BotCommand("posts", "List broadcast posts"),
         BotCommand("delpost", "Delete a specific post from channel"),
         BotCommand("setmainchannel", "Set default main channel"),
-        BotCommand("addchannel", "Add a new channel product"),
+        BotCommand("addchannel", "Add a single channel"),
         BotCommand("editchannel", "Edit a channel"),
         BotCommand("delchannel", "Deactivate a channel"),
         BotCommand("channels", "List all channels"),
         BotCommand("getid", "Get Chat ID of current or forwarded chat"),
-        BotCommand("setchatid", "Set Channel Chat ID for Anti-Leak"),
-        BotCommand("grantaccess", "Grant free access to a user"),
+        BotCommand("setchatid", "Set Channel Chat ID"),
         BotCommand("broadcast", "Broadcast a message to all users"),
-        BotCommand("stats", "View full statistics"),
-        BotCommand("wallet", "View Telegram Stars wallet balance & recent txns"),
+        BotCommand("stats", "View full bot & queue statistics"),
         BotCommand("users", "List recent users"),
-        BotCommand("payments", "List payments for a channel"),
-        BotCommand("check", "Check Stars payment status by Order or Charge ID"),
         BotCommand("mandatory", "View status of mandatory channels"),
-        BotCommand("checklinks", "Validate channel links & get working links"),
+        BotCommand("checklinks", "Validate channel links & detect duplicates"),
         BotCommand("newlinks", "Compare links & get links not added in bot yet"),
         BotCommand("ban", "Ban a user"),
         BotCommand("unban", "Unban a user"),
@@ -6813,10 +6215,9 @@ async def post_init(app: Application) -> None:
 
 
 async def post_shutdown(app: Application) -> None:
-    """Cleanup Stars wallet listener, HTTP clients, and background workers on shutdown."""
+    """Cleanup hourly auto-poster, HTTP clients, Telethon session, and background workers on shutdown."""
     for task_key, label in (
-        ("stars_wallet_task", "Stars wallet listener"),
-        ("poller_task", "Stars backup reconciler"),
+        ("queue_poster_task", "Hourly link queue auto-poster"),
         ("backfill_task", "Metadata backfill worker"),
         ("monitor_task", "Channel link monitor"),
     ):
@@ -6824,9 +6225,10 @@ async def post_shutdown(app: Application) -> None:
         if task:
             task.cancel()
             logger.info("%s cancelled.", label)
-    if _STARS_WALLET_CLIENT is not None:
-        await _STARS_WALLET_CLIENT.close()
-        logger.info("Stars wallet HTTP client closed.")
+    if _SHORTENER_CLIENT is not None:
+        await _SHORTENER_CLIENT.close()
+        logger.info("Shortener HTTP client closed.")
+    await inspector.close_telethon_client()
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -6998,19 +6400,21 @@ def main() -> None:
         fallbacks=[cancel_handler],
     )
 
-    # ── Payment verify conversation ──────────────────────────────────────────
-    verify_conv = ConversationHandler(
+    # ── Batch Add Links Queue conversation (/add_links) ──────────────────────
+    add_links_conv = ConversationHandler(
         entry_points=[
-            CallbackQueryHandler(cb_verify_prompt, pattern=r"^verify_prompt:"),
-            CommandHandler("verify", lambda u, c: u.message.reply_text(
-                "Please use the ⭐ Pay Stars button from /menu or a channel post — payments are auto-verified instantly, or tap '🔄 I've Paid — Check Status'."
-            )),
+            CommandHandler(["add_links", "addlinks"], cmd_add_links),
         ],
         states={
-            VERIFY_ID: [MessageHandler(filters.TEXT & ~filters.COMMAND, handle_verify_id)],
+            ADD_LINKS_WAIT: [
+                MessageHandler(
+                    (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
+                    add_links_receive,
+                ),
+            ],
         },
         fallbacks=[cancel_handler],
-        per_message=False,
+        allow_reentry=True,
     )
 
     # ── Check Links conversation ─────────────────────────────────────────────
@@ -7051,11 +6455,11 @@ def main() -> None:
     )
 
     # ── Register all handlers ────────────────────────────────────────────────
+    app.add_handler(add_links_conv)
     app.add_handler(post_conv)
     app.add_handler(add_channel_conv)
     app.add_handler(edit_channel_conv)
     app.add_handler(broadcast_conv)
-    app.add_handler(verify_conv)
     app.add_handler(checklinks_conv)
     app.add_handler(newlinks_conv)
 
@@ -7066,17 +6470,17 @@ def main() -> None:
     app.add_handler(ChatJoinRequestHandler(handle_chat_join_request))
     app.add_handler(ChatMemberHandler(handle_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
 
-    # Fallback Telegram Stars handlers on main bot (active if STARS_WALLET_BOT_TOKEN is unset)
-    app.add_handler(PreCheckoutQueryHandler(handle_main_bot_pre_checkout))
-    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, handle_main_bot_successful_payment))
-
     # Basic user commands
     app.add_handler(CommandHandler("start",        cmd_start))
     app.add_handler(CommandHandler("menu",         cmd_menu))
     app.add_handler(CommandHandler("mypurchases",  cmd_mypurchases))
     app.add_handler(CommandHandler(["help", "instructions"], cmd_help))
 
-    # Admin commands
+    # Admin commands (including batch link queue & hourly auto-poster)
+    app.add_handler(CommandHandler(["queue", "links", "listlinks"], cmd_queue))
+    app.add_handler(CommandHandler(["postnow", "postnext"], cmd_postnow))
+    app.add_handler(CommandHandler(["dellink", "removelink"], cmd_dellink))
+    app.add_handler(CommandHandler("setinterval",    cmd_setinterval))
     app.add_handler(CommandHandler("mandatory",      cmd_mandatory))
     app.add_handler(CommandHandler("posts",          cmd_posts))
     app.add_handler(CommandHandler(["clearposts", "delposts"], cmd_clearposts))
@@ -7090,20 +6494,16 @@ def main() -> None:
     app.add_handler(CommandHandler("delchannel",     cmd_delchannel))
     app.add_handler(CommandHandler("grantaccess",    cmd_grantaccess))
     app.add_handler(CommandHandler("stats",          cmd_stats))
-    app.add_handler(CommandHandler(["wallet", "starsbalance", "stars"], cmd_wallet))
     app.add_handler(CommandHandler("users",          cmd_users))
-    app.add_handler(CommandHandler("payments",       cmd_payments))
-    app.add_handler(CommandHandler(["check", "checkpayment", "payment"], cmd_check_payment))
     app.add_handler(CommandHandler("ban",            cmd_ban))
     app.add_handler(CommandHandler("unban",          cmd_unban))
 
     # Inline button callbacks
+    app.add_handler(CallbackQueryHandler(cb_queue_action, pattern=r"^queue_act:"))
     app.add_handler(CallbackQueryHandler(cb_check_subscription, pattern=r"^check_sub:"))
     app.add_handler(CallbackQueryHandler(cb_view_channel,  pattern=r"^view:"))
     app.add_handler(CallbackQueryHandler(cb_get_link,      pattern=r"^getlink:"))
     app.add_handler(CallbackQueryHandler(cb_buy_channel,   pattern=r"^buy:"))
-    app.add_handler(CallbackQueryHandler(cb_check_payment, pattern=r"^check_?pay:"))
-    app.add_handler(CallbackQueryHandler(cb_adm_force_pay, pattern=r"^adm_force_pay:"))
     app.add_handler(CallbackQueryHandler(cb_del_channel,   pattern=r"^del_channel:"))
     app.add_handler(CallbackQueryHandler(cb_deactivate_and_delete_channel, pattern=r"^deactivate_del_ch:"))
     app.add_handler(CallbackQueryHandler(cb_recheck_channel, pattern=r"^recheck_ch:"))
