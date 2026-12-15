@@ -404,11 +404,10 @@ def build_channel_post_caption(
     custom_text: str = "",
 ) -> str:
     """
-    Build the Main Channel post text with bold Channel Name, Videos, and Photos.
+    Build the Main Channel post text with bold Channel Name (Videos/Photos removed
+    because Telegram hides media counters on private t.me/+ invite links).
     """
     safe_name = html.escape((channel_name or "VIP Channel").strip())
-    vid_disp = html.escape(inspector.format_count_display(videos))
-    pho_disp = html.escape(inspector.format_count_display(photos))
 
     header = "<blockquote><b>🔥 EXCLUSIVE CHANNEL DROP 🔥</b></blockquote>\n"
     if custom_text:
@@ -416,9 +415,7 @@ def build_channel_post_caption(
 
     return (
         f"{header}"
-        f"<blockquote>📛 <b>Channel Name:</b> <b>{safe_name}</b>\n"
-        f"🎬 <b>Videos:</b> <b>{vid_disp}</b>\n"
-        f"📸 <b>Photos:</b> <b>{pho_disp}</b></blockquote>\n"
+        f"<blockquote>📛 <b>Channel Name:</b> <b>{safe_name}</b></blockquote>\n"
         f"👇 <b>Tap the button below to get the final channel link:</b>"
     )
 
@@ -431,17 +428,13 @@ def build_bot_shortener_delivery_card(
     arolink_url: str = "",
 ) -> tuple[str, InlineKeyboardMarkup]:
     """
-    Build the inside-bot message showing bold Channel Name, Videos, Photos
+    Build the inside-bot message showing bold Channel Name
     and BOTH shortener buttons (VPLinks + AroLinks) to get the final channel link.
     """
     safe_name = html.escape((channel_name or "VIP Channel").strip())
-    vid_disp = html.escape(inspector.format_count_display(videos))
-    pho_disp = html.escape(inspector.format_count_display(photos))
 
     text = (
-        f"<blockquote>📛 <b>Channel Name:</b> <b>{safe_name}</b>\n"
-        f"🎬 <b>Videos:</b> <b>{vid_disp}</b>\n"
-        f"📸 <b>Photos:</b> <b>{pho_disp}</b></blockquote>\n"
+        f"<blockquote>📛 <b>Channel Name:</b> <b>{safe_name}</b></blockquote>\n"
         f"<blockquote>🔓 <b>Tap any button below to get your Final Channel Link:</b>\n"
         f"• <i>Both VPLinks and AroLinks open the exact same channel — choose either link!</i>\n"
         f"──────────────────────────\n"
@@ -1307,7 +1300,11 @@ async def publish_queued_link(
             queue_id=qid,
         )
         if not vp_url and not ar_url:
-            err_msg = "Both VPLinks and AroLinks APIs failed to shorten this link."
+            sh = get_shortener()
+            if not sh.vplink_configured and not sh.arolink_configured:
+                err_msg = "VPLINK_API_TOKEN and AROLINK_API_TOKEN are missing in .env."
+            else:
+                err_msg = "Both VPLinks and AroLinks APIs failed to shorten this link."
             logger.error("[QUEUE POSTER] #%d %s (%s)", qid, err_msg, clean_link)
             return False, err_msg, None
 
@@ -3956,13 +3953,6 @@ async def _save_batch_links_and_reply(
         if len(dups) > 10:
             lines.append(f"<i>…and {len(dups) - 10} more duplicates</i>")
 
-    if not inspector.is_telethon_configured():
-        lines.append(
-            "\n💡 <i>Tip: Set <code>TG_API_ID</code>, <code>TG_API_HASH</code>, and <code>TG_STRING_SESSION</code> in "
-            "<code>.env</code> (run <code>generate_telethon_session.py</code>) so private <code>t.me/+</code> links "
-            "automatically copy exact Videos &amp; Photos counts!</i>"
-        )
-
     kb = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🚀 Post Next Link Now", callback_data="queue_act:post_next"),
@@ -3999,7 +3989,7 @@ async def cmd_add_links(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         "📥 <b>Add Channel Links to Auto-Post Queue</b>\n\n"
         "Send your <b>batch of Telegram channel links in one shot</b> (one per line or separated by spaces).\n\n"
         "✅ Each link will be saved one by one in the database with sequential numbering (<b>#1, #2, #3…</b>).\n"
-        f"⏱️ The bot automatically opens each channel, copies <b>Channel Name</b>, <b>Videos</b> &amp; <b>Photos</b>, "
+        f"⏱️ The bot automatically extracts the <b>Channel Name</b>, "
         f"generates both <b>VPLinks</b> &amp; <b>AroLinks</b>, and posts <b>1 link every {get_auto_post_interval_minutes()} min</b>!\n\n"
         f"📊 Currently pending in queue: <b>{counts['pending']}</b>\n"
         "Type /cancel anytime to abort.",
@@ -4043,7 +4033,6 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
             mins, secs = divmod(rem, 60)
             next_run_str = f"in {mins}m {secs}s"
 
-    telethon_str = "✅ Active (Exact private Videos/Photos)" if inspector.is_telethon_configured() else "⚠️ Web-only (set TG_STRING_SESSION for private counts)"
     shortener = get_shortener()
     vp_ok = "✅" if shortener.vplink_configured else "❌"
     ar_ok = "✅" if shortener.arolink_configured else "❌"
@@ -4053,7 +4042,6 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
         "<blockquote>"
         f"⏳ <b>Pending:</b> <b>{counts['pending']}</b> | ✅ <b>Posted:</b> <b>{counts['posted']}</b> | ❌ <b>Expired:</b> <b>{counts['expired']}</b>\n"
         f"⏱️ <b>Auto-Post:</b> {'🟢 ON' if enabled else '⏸️ PAUSED'} (Every <b>{interval_min} min</b>) • Next: <b>{next_run_str}</b>\n"
-        f"🔍 <b>Inspector:</b> {telethon_str}\n"
         f"🔗 <b>Shorteners:</b> VPLinks {vp_ok} • AroLinks {ar_ok}</blockquote>",
     ]
 
@@ -4108,8 +4096,8 @@ async def cmd_postnow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
     status_msg = await update.message.reply_text(
-        "⏳ Opening channel, copying <b>Channel Name</b>, <b>Videos</b> &amp; <b>Photos</b>, "
-        "generating <b>VPLinks</b> + <b>AroLinks</b>, and posting to Main Channel…",
+        "⏳ Extracting <b>Channel Name</b>, generating <b>VPLinks</b> + <b>AroLinks</b>, "
+        "and posting to Main Channel…",
         parse_mode=ParseMode.HTML,
     )
     ok, msg_info, info = await publish_queued_link(ctx.bot, queue_id=target_qid)
@@ -4117,8 +4105,6 @@ async def cmd_postnow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await status_msg.edit_text(
             f"🎉 <b>Posted Queued Link #{info['queue_id']} Successfully!</b>\n\n"
             f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
-            f"🎬 <b>Videos:</b> <b>{html.escape(inspector.format_count_display(info['videos']))}</b>\n"
-            f"📸 <b>Photos:</b> <b>{html.escape(inspector.format_count_display(info['photos']))}</b>\n"
             f"🔗 <b>VPLinks:</b> <code>{html.escape(info['vplink_url'] or 'N/A')}</code>\n"
             f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>\n"
             f"📢 <b>Main Channel:</b> <code>{html.escape(info['target'])}</code> (Msg <code>#{info['msg_id']}</code>)",
@@ -4196,8 +4182,6 @@ async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
                 text=(
                     f"🎉 <b>Posted Queued Link #{info['queue_id']}!</b>\n"
                     f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
-                    f"🎬 <b>Videos:</b> <b>{html.escape(inspector.format_count_display(info['videos']))}</b>\n"
-                    f"📸 <b>Photos:</b> <b>{html.escape(inspector.format_count_display(info['photos']))}</b>\n"
                     f"🔗 <b>VPLinks:</b> <code>{html.escape(info['vplink_url'] or 'N/A')}</code>\n"
                     f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>"
                 ),
@@ -5147,7 +5131,6 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     shortener = get_shortener()
     vp_ok = "✅" if shortener.vplink_configured else "❌"
     ar_ok = "✅" if shortener.arolink_configured else "❌"
-    tg_mode = "✅ Telethon Active" if inspector.is_telethon_configured() else "⚠️ Web-only fallback"
 
     summary_text = (
         "<blockquote><b>📊 Bot &amp; Queue Statistics</b></blockquote>\n"
@@ -5161,8 +5144,7 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"✅ Posted Links:     <b>{q_counts['posted']}</b>\n"
         f"❌ Expired Links:    <b>{q_counts['expired']}</b>\n"
         f"⏱️ Auto-Poster:      <b>{auto_state}</b> (Every <b>{interval_min} min</b>)\n"
-        f"🔗 Shorteners:       VPLinks {vp_ok} • AroLinks {ar_ok}\n"
-        f"🔍 Inspector:        {tg_mode}</blockquote>"
+        f"🔗 Shorteners:       VPLinks {vp_ok} • AroLinks {ar_ok}</blockquote>"
     )
     await update.message.reply_text(summary_text, parse_mode=ParseMode.HTML)
 
