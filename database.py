@@ -1237,7 +1237,7 @@ def get_queue_links(
 
 def get_queue_counts(db_path: str) -> dict:
     conn = get_connection(db_path)
-    counts = {"pending": 0, "posted": 0, "expired": 0, "failed": 0, "total": 0}
+    counts = {"pending": 0, "posted": 0, "expired": 0, "failed": 0, "deleted": 0, "total": 0}
     rows = conn.execute(
         "SELECT status, COUNT(*) AS cnt FROM link_queue GROUP BY status"
     ).fetchall()
@@ -1248,6 +1248,76 @@ def get_queue_counts(db_path: str) -> dict:
             counts[st] = c
         counts["total"] += c
     return counts
+
+
+def get_posted_queue_links(db_path: str) -> list:
+    """Return all links in `link_queue` that have already been posted to a channel."""
+    conn = get_connection(db_path)
+    return conn.execute(
+        "SELECT * FROM link_queue WHERE status = 'posted' ORDER BY id ASC"
+    ).fetchall()
+
+
+def get_queue_link_for_channel(
+    db_path: str,
+    channel_id: Optional[int] = None,
+    link: str = "",
+) -> Optional[sqlite3.Row]:
+    """Find the most relevant `link_queue` entry for a posted channel by channel_id or link."""
+    conn = get_connection(db_path)
+    if channel_id is not None:
+        row = conn.execute(
+            "SELECT * FROM link_queue WHERE channel_id = ? ORDER BY (status = 'posted') DESC, id DESC LIMIT 1",
+            (int(channel_id),),
+        ).fetchone()
+        if row:
+            return row
+    clean = (link or "").strip()
+    if clean:
+        norm = _normalize_queue_key(clean)
+        row = conn.execute(
+            "SELECT * FROM link_queue WHERE norm_link = ? OR link = ? ORDER BY (status = 'posted') DESC, id DESC LIMIT 1",
+            (norm, clean),
+        ).fetchone()
+        if row:
+            return row
+    return None
+
+
+def mark_queue_link_deleted(
+    db_path: str,
+    *,
+    queue_id: Optional[int] = None,
+    channel_id: Optional[int] = None,
+    link: str = "",
+) -> int:
+    """Mark posted `link_queue` row(s) as deleted after admin removes the Main Channel post."""
+    conn = get_connection(db_path)
+    affected = 0
+    with _WRITE_LOCK:
+        if queue_id is not None:
+            cur = conn.execute(
+                "UPDATE link_queue SET status = 'deleted', channel_msg_id = NULL WHERE id = ?",
+                (int(queue_id),),
+            )
+            affected += cur.rowcount
+        if channel_id is not None:
+            cur = conn.execute(
+                "UPDATE link_queue SET status = 'deleted', channel_msg_id = NULL WHERE channel_id = ? AND status = 'posted'",
+                (int(channel_id),),
+            )
+            affected += cur.rowcount
+        clean = (link or "").strip()
+        if clean:
+            norm = _normalize_queue_key(clean)
+            cur = conn.execute(
+                "UPDATE link_queue SET status = 'deleted', channel_msg_id = NULL WHERE (norm_link = ? OR link = ?) AND status = 'posted'",
+                (norm, clean),
+            )
+            affected += cur.rowcount
+        if affected > 0:
+            conn.commit()
+    return affected
 
 
 def update_queue_link(db_path: str, queue_id: int, **kwargs) -> bool:

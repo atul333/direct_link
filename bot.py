@@ -1286,20 +1286,15 @@ async def publish_queued_link(
                 logger.warning("[QUEUE POSTER] Transient error checking #%d (%s): %s — will retry.", qid, clean_link, reason)
                 return False, f"Transient check error on #{qid}: {reason}", None
 
-            await asyncio.to_thread(
-                db.update_queue_link,
-                DB_PATH,
-                qid,
-                status="expired",
-                error_note=reason,
-            )
-            logger.warning("[QUEUE POSTER] Marked queued link #%d (%s) as expired: %s", qid, clean_link, reason)
+            await asyncio.to_thread(db.delete_queue_link, DB_PATH, qid)
+            logger.warning("[QUEUE POSTER] Auto-deleted expired queued link #%d (%s): %s", qid, clean_link, reason)
             asyncio.create_task(
                 _notify_admins_queue_alert(
                     bot,
-                    f"⚠️ <b>Hourly Queue Skipped Expired Link #{qid}</b>\n\n"
+                    f"🗑️ <b>Expired Queued Link #{qid} Deleted Automatically</b>\n\n"
                     f"🔗 <code>{html.escape(clean_link)}</code>\n"
-                    f"❌ <b>Reason:</b> <i>{html.escape(reason)}</i>",
+                    f"❌ <b>Reason:</b> <i>{html.escape(reason)}</i>\n"
+                    f"<i>Moving on to the next active link in queue.</i>",
                 )
             )
             return False, f"EXPIRED:#{qid}:{reason}", None
@@ -2372,14 +2367,24 @@ async def cleanup_dead_channel(bot, channel: dict, reason: str) -> dict:
     posts = await asyncio.to_thread(db.get_posts_for_channel_exact, DB_PATH, cid, link)
     msg_posts = [p for p in posts if p["channel_msg_id"]]
 
+    # Also include any posted Main Channel message tracked on `link_queue`
+    q_match = await asyncio.to_thread(db.get_queue_link_for_channel, DB_PATH, cid, link)
+    msg_targets: list[tuple[Optional[int], int, str]] = [
+        (int(p["id"]), int(p["channel_msg_id"]), (p["target_channel"] or "").strip() or default_main)
+        for p in msg_posts
+    ]
+    if q_match and row_get(q_match, "channel_msg_id"):
+        q_mid = int(q_match["channel_msg_id"])
+        q_tgt = (row_get(q_match, "target_channel") or "").strip() or default_main
+        if not any(mid == q_mid for _, mid, _ in msg_targets):
+            msg_targets.append((None, q_mid, q_tgt))
+
     deleted_msg_ids: list[int] = []
     already_gone_ids: list[int] = []
     delete_errors: list[str] = []
     attempted_targets: set[tuple[str, int]] = set()
 
-    for p in msg_posts:
-        msg_id = int(p["channel_msg_id"])
-        target = (p["target_channel"] or "").strip() or default_main
+    for post_row_id, msg_id, target in msg_targets:
         if not target:
             delete_errors.append(f"Msg #{msg_id}: no Main Channel configured")
             continue
@@ -2391,14 +2396,16 @@ async def cleanup_dead_channel(bot, channel: dict, reason: str) -> dict:
 
         dedup_key = (str(target_chat_id), msg_id)
         if dedup_key in attempted_targets:
-            await asyncio.to_thread(db.clear_post_msg_id, DB_PATH, p["id"])
+            if post_row_id is not None:
+                await asyncio.to_thread(db.clear_post_msg_id, DB_PATH, post_row_id)
             continue
         attempted_targets.add(dedup_key)
 
         try:
             await bot.delete_message(chat_id=target_chat_id, message_id=msg_id)
             deleted_msg_ids.append(msg_id)
-            await asyncio.to_thread(db.clear_post_msg_id, DB_PATH, p["id"])
+            if post_row_id is not None:
+                await asyncio.to_thread(db.clear_post_msg_id, DB_PATH, post_row_id)
             logger.info(
                 "[AUTO-CLEANUP] Deleted Main Channel post #%d (chat=%s) for dead channel #%d (%s).",
                 msg_id, target_chat_id, cid, ch_name,
@@ -2411,7 +2418,8 @@ async def cleanup_dead_channel(bot, channel: dict, reason: str) -> dict:
                 or "message identifier is not specified" in err_low
             ):
                 already_gone_ids.append(msg_id)
-                await asyncio.to_thread(db.clear_post_msg_id, DB_PATH, p["id"])
+                if post_row_id is not None:
+                    await asyncio.to_thread(db.clear_post_msg_id, DB_PATH, post_row_id)
                 logger.info(
                     "[AUTO-CLEANUP] Post #%d for channel #%d already absent from Telegram; cleared msg_id in DB.",
                     msg_id, cid,
@@ -2429,8 +2437,9 @@ async def cleanup_dead_channel(bot, channel: dict, reason: str) -> dict:
                 msg_id, target_chat_id, cid, exc,
             )
 
-    # Deactivate channel in DB (preserves channel record, payments, user access & post photo_file_id)
+    # Deactivate channel in DB & mark any linked posted queue entry deleted so it won't re-alert
     await asyncio.to_thread(db.deactivate_channel, DB_PATH, cid, link)
+    await asyncio.to_thread(db.mark_queue_link_deleted, DB_PATH, channel_id=cid, link=link)
     invalidate_channel_cache()
     _MONITOR_NOTIFIED_DEAD.pop(cid, None)
     logger.warning(
@@ -2646,14 +2655,70 @@ async def _get_admin_mention_html(bot, admin_id: int) -> str:
     return mention_link
 
 
+_MONITOR_RUN_LOCK = asyncio.Lock()
+_MONITOR_NOTIFIED_QUEUE_DEAD: dict[int, tuple[str, float]] = {}
+
+
+def _build_telegram_post_url(target_channel: str, msg_id: int) -> str:
+    """Build a direct clickable Telegram URL to a specific channel post."""
+    tgt = str(target_channel or "").strip()
+    if not tgt or not msg_id:
+        return ""
+    if tgt.startswith("-100") and tgt[4:].isdigit():
+        return f"https://t.me/c/{tgt[4:]}/{int(msg_id)}"
+    if tgt.startswith("@"):
+        return f"https://t.me/{tgt.lstrip('@')}/{int(msg_id)}"
+    if re.match(r"^[A-Za-z][A-Za-z0-9_]{3,}$", tgt):
+        return f"https://t.me/{tgt}/{int(msg_id)}"
+    return ""
+
+
+async def _notify_admins_deleted_queue_links(
+    bot, deleted_items: list[tuple[int, str, str]]
+) -> None:
+    """Inform admins whenever expired pending links are auto-deleted from `link_queue`."""
+    if not deleted_items:
+        return
+    admin_ids = get_admin_ids()
+    if not admin_ids:
+        return
+
+    lines = [
+        f"🗑️ <b>Auto-Deleted {len(deleted_items)} Expired Link(s) from Queue</b>\n",
+        "The link checker found expired/banned pending link(s) in the queue and removed them immediately:\n",
+    ]
+    for qid, link, reason in deleted_items[:25]:
+        lines.append(
+            f"• <b>Queue #{qid}</b>: <code>{html.escape(link)}</code>\n"
+            f"  ❌ <i>{html.escape(reason)}</i>"
+        )
+    if len(deleted_items) > 25:
+        lines.append(f"\n<i>…and {len(deleted_items) - 25} more expired queued link(s) deleted.</i>")
+
+    text = "\n".join(lines)
+    if len(text) > 4000:
+        text = text[:3950] + "\n<i>…(use /queue to view remaining pending links)</i>"
+
+    for aid in admin_ids:
+        try:
+            await bot.send_message(
+                chat_id=aid,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.warning("Failed to send queue-deletion summary to admin %d: %s", aid, exc)
+
+
 async def _notify_admins_of_dead_channels(
-    bot, dead_items: list[tuple[dict, str, list[int]]]
+    bot, dead_items: list[dict]
 ) -> None:
     """
-    Send mention alert(s) to all admins for expired/banned channels WITHOUT auto-deactivating
-    or auto-deleting posts. Gives admin one-click buttons to Open, Re-check, or Deactivate
-    the link & Delete its Main Channel post(s).
-    Batches up to 5 channels per message so every channel gets buttons safely under Telegram limits.
+    Send mention alert(s) to all admins for expired/banned POSTED channels with full
+    post details (Channel No, Channel Name, Target Channel, Msg ID, Posted At, clickable
+    Post Link) so admin can inspect and delete the post in 1 click.
+    Never auto-deletes already-sent Main Channel posts.
     """
     if not dead_items:
         return
@@ -2674,40 +2739,74 @@ async def _notify_admins_of_dead_channels(
         item_blocks: list[str] = []
         buttons: list[list[InlineKeyboardButton]] = []
 
-        for offset, (ch, reason, post_msg_ids) in enumerate(batch):
+        for offset, item in enumerate(batch):
             idx = start_num + offset
-            cid = ch["id"]
-            ch_name = html.escape((row_get(ch, "name") or f"Channel #{cid}").strip())
-            short_name = (row_get(ch, "name") or f"#{cid}").strip()[:20]
+            cid = item.get("channel_id")
+            qid = item.get("queue_id")
+            display_tag = f"#{qid}" if qid else f"#{cid}"
+            raw_name = (item.get("name") or f"Channel {display_tag}").strip()
+            ch_name = html.escape(raw_name)
+            short_name = raw_name[:18]
             safe_ch_name = f"\u2066{ch_name}\u2069\u200e"
             safe_short_name = f"\u2066{short_name}\u2069\u200e"
-            link = (row_get(ch, "link") or "").strip()
+            link = (item.get("link") or "").strip()
+            reason = str(item.get("reason") or "Expired or banned")
+            post_msg_ids = item.get("post_msg_ids") or []
+            target_ch = str(item.get("target_channel") or "").strip()
+            posted_at = str(item.get("posted_at") or "").strip()
 
+            id_bits = []
+            if qid:
+                id_bits.append(f"Channel No: <code>#{qid}</code>")
+            if cid:
+                id_bits.append(f"DB ID: <code>#{cid}</code>")
+            id_meta = " • ".join(id_bits)
+
+            first_post_url = ""
             if post_msg_ids:
                 msg_list = ", ".join(f"#{m}" for m in post_msg_ids[:5])
-                post_status = f"📢 Main Channel Post: Msg {msg_list}"
+                first_post_url = _build_telegram_post_url(target_ch, post_msg_ids[0])
+                post_details = f"📢 <b>Main Channel Post:</b> Msg <code>{msg_list}</code>"
+                if target_ch:
+                    post_details += f" in <code>{html.escape(target_ch)}</code>"
+                if posted_at:
+                    post_details += f" ({html.escape(posted_at[:16])})"
+                if first_post_url:
+                    post_details += f"\n🔗 <b>Post Link:</b> <a href=\"{html.escape(first_post_url)}\">Open Post #{post_msg_ids[0]}</a>"
             else:
-                post_status = "ℹ️ No published Main Channel post in DB"
+                post_details = "ℹ️ <b>Main Channel Post:</b> No message ID recorded in DB"
 
             item_blocks.append(
-                f"\u200e<b>{idx}. {safe_ch_name}</b> (ID: <code>#{cid}</code>)\n"
-                f"🔗 <code>{html.escape(link)}</code>\n"
+                f"\u200e<b>{idx}. {safe_ch_name}</b> ({id_meta})\n"
+                f"🔗 <b>Expired Link:</b> <code>{html.escape(link)}</code>\n"
                 f"⚠️ <b>Status:</b> <i>{html.escape(reason)}</i>\n"
-                f"📌 🟢 Active in /menu • {post_status}"
+                f"{post_details}"
             )
 
             open_url = link if link.startswith(("http://", "https://")) else f"https://t.me/{link.lstrip('@')}"
             row_btns = []
             if open_url.startswith(("http://", "https://")):
-                row_btns.append(InlineKeyboardButton(f"🔗 Open #{cid}", url=open_url))
-            row_btns.append(InlineKeyboardButton(f"🔄 Re-check #{cid}", callback_data=f"recheck_ch:{cid}"))
+                row_btns.append(InlineKeyboardButton(f"🔗 Open {display_tag}", url=open_url))
+            if first_post_url:
+                row_btns.append(InlineKeyboardButton(f"📢 View Post #{post_msg_ids[0]}", url=first_post_url))
+            if cid:
+                row_btns.append(InlineKeyboardButton(f"🔄 Re-check", callback_data=f"recheck_ch:{cid}"))
             buttons.append(row_btns)
-            buttons.append([
-                InlineKeyboardButton(
-                    f"\u200e🗑️ Deactivate & Delete Post #{cid} ({safe_short_name})",
-                    callback_data=f"deactivate_del_ch:{cid}",
-                )
-            ])
+
+            if cid:
+                buttons.append([
+                    InlineKeyboardButton(
+                        f"\u200e🗑️ Delete Post & Deactivate {display_tag} ({safe_short_name})",
+                        callback_data=f"deactivate_del_ch:{cid}",
+                    )
+                ])
+            elif qid:
+                buttons.append([
+                    InlineKeyboardButton(
+                        f"\u200e🗑️ Delete Main Channel Post #{qid} ({safe_short_name})",
+                        callback_data=f"deactivate_del_q:{qid}",
+                    )
+                ])
 
         body_details = "\n\n".join(item_blocks)
         reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
@@ -2717,12 +2816,12 @@ async def _notify_admins_of_dead_channels(
             try:
                 mention = await _get_admin_mention_html(bot, aid)
                 alert_text = (
-                    f"🚨 <b>Channel Link Alert — Action Required{batch_suffix}</b> 🚨\n"
+                    f"🚨 <b>Expired Posted Channel Alert — Delete Required{batch_suffix}</b> 🚨\n"
                     f"👤 Attention {mention}\n\n"
-                    f"The 10-minute link checker detected <b>{total_count}</b> expired or banned channel link(s):\n\n"
+                    f"Detected <b>{total_count}</b> already-posted channel(s) whose link expired or got banned:\n\n"
                     f"{body_details}\n\n"
-                    f"🛡️ <i>No links were auto-deactivated and no channel posts were deleted automatically. "
-                    f"Validate below and tap <b>🗑️ Deactivate &amp; Delete Post</b> when ready.</i>"
+                    f"🛡️ <i>Posted channel messages were NOT auto-deleted. Inspect the post link above and tap "
+                    f"<b>🗑️ Delete Post &amp; Deactivate</b> to remove it from the Main Channel.</i>"
                 )
                 if len(alert_text) > 4096:
                     alert_text = alert_text[:4000] + "\n\n<i>...run /channels to view full list.</i>"
@@ -2735,11 +2834,65 @@ async def _notify_admins_of_dead_channels(
                     disable_notification=False,
                 )
                 logger.info(
-                    "Sent expired-channel alert%s (%d channel(s)) to admin %d.",
+                    "Sent expired posted-channel alert%s (%d channel(s)) to admin %d.",
                     batch_suffix, len(batch), aid,
                 )
             except Exception as exc:
                 logger.warning("Failed to send dead-channel alert to admin %d: %s", aid, exc)
+
+
+async def cb_deactivate_and_delete_queue_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin callback: delete a posted `link_queue` post from Main Channel & mark it deleted."""
+    query = update.callback_query
+    if not is_admin(query.from_user.id):
+        await query.answer("⛔ Admin only.", show_alert=True)
+        return
+    try:
+        qid = int(query.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        await query.answer("❌ Invalid queue ID.", show_alert=True)
+        return
+
+    q_row = await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, qid)
+    if not q_row:
+        await query.answer("❌ Queue record not found.", show_alert=True)
+        return
+
+    await query.answer("⏳ Deleting Main Channel post...")
+    msg_id = row_get(q_row, "channel_msg_id")
+    target = (row_get(q_row, "target_channel") or "").strip() or (
+        await asyncio.to_thread(db.get_setting, DB_PATH, "main_channel_id") or MAIN_CHANNEL_ID
+    )
+    ch_name = html.escape((row_get(q_row, "channel_name") or f"Channel #{qid}").strip())
+    post_note = "ℹ️ No message ID recorded"
+
+    if msg_id and target:
+        try:
+            try:
+                t_chat = int(target)
+            except (ValueError, TypeError):
+                t_chat = target
+            await ctx.bot.delete_message(chat_id=t_chat, message_id=int(msg_id))
+            post_note = f"🗑️ Deleted Main Channel Post Msg #{msg_id}"
+        except Exception as exc:
+            post_note = f"⚠️ Delete note (Msg #{msg_id}): {html.escape(str(exc)[:120])}"
+
+    await asyncio.to_thread(db.mark_queue_link_deleted, DB_PATH, queue_id=qid)
+    _MONITOR_NOTIFIED_QUEUE_DEAD.pop(qid, None)
+    if row_get(q_row, "channel_id"):
+        await asyncio.to_thread(db.deactivate_channel, DB_PATH, int(q_row["channel_id"]), q_row["link"] or "")
+        invalidate_channel_cache()
+
+    await ctx.bot.send_message(
+        chat_id=query.message.chat_id,
+        reply_to_message_id=query.message.message_id,
+        text=(
+            f"✅ <b>Expired Posted Channel #{qid} Cleaned Up!</b>\n\n"
+            f"• <b>Channel:</b> <b>{ch_name}</b> (<code>#{qid}</code>)\n"
+            f"• {post_note}"
+        ),
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cb_deactivate_and_delete_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2903,68 +3056,50 @@ async def cb_recheck_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer(f"❌ Channel #{cid} is STILL DEAD:\n{detail[:140]}", show_alert=True)
 
 
-async def run_periodic_channel_link_check(bot) -> list[tuple[dict, str, list[int]]]:
+async def clean_expired_pending_queue_links(
+    bot,
+    *,
+    notify_admins: bool = True,
+) -> dict:
     """
-    Single pass of the periodic 10-minute channel link check using the exact /checklinks logic.
-    Checks ONLY currently ACTIVE channels (is_active = 1) — never scans already-deactivated
-    channels. Double-verifies any dead/banned links and sends a mention alert to admins
-    WITHOUT auto-deactivating any link or deleting any channel posts.
-    Admin can then tap 'Deactivate & Delete Post' directly from the alert.
+    Scan ALL pending links in `link_queue` (status = 'pending') and IMMEDIATELY DELETE
+    any link confirmed expired/banned (double-verified, ignoring transient rate-limit errors).
     """
-    raw_channels = await asyncio.to_thread(db.get_active_channels, DB_PATH)
-    if not raw_channels:
-        return []
+    pending_rows = await asyncio.to_thread(db.get_queue_links, DB_PATH, "pending", 500)
+    if not pending_rows:
+        return {"checked": 0, "alive": 0, "deleted": [], "transient_skips": 0}
 
-    # Deduplicate active channels by canonical link (preferring newest ID)
-    by_key: dict[str, dict] = {}
-    ordered_channels: list[dict] = []
-    for ch in sorted(raw_channels, key=lambda r: int(r["id"]), reverse=True):
-        if not row_get(ch, "is_active", 0):
-            continue
-        link = (row_get(ch, "link") or "").strip()
-        if not link:
-            continue
-        key = _canonical_telegram_link_key(link) or link
-        if key in by_key:
-            continue
-        ch_d = dict(ch)
-        by_key[key] = ch_d
-        ordered_channels.append(ch_d)
-    ordered_channels.sort(key=lambda r: int(r["id"]))
-
-    remind_after = int(os.getenv("CHANNEL_ALERT_REMIND_SECONDS", "3600"))
     step_delay = float(os.getenv("CHANNEL_MONITOR_STEP_DELAY_SECONDS", "2.0"))
     transient_keywords = ("rate limit", "connection error", "busy", "timeout", "timed out", "could not verify", "throttling")
-    dead_confirmed: list[tuple[dict, str]] = []
+    dead_confirmed: list[tuple[int, str, str]] = []
     alive_count = 0
     transient_skips = 0
 
-    for idx, ch in enumerate(ordered_channels):
+    for idx, row in enumerate(pending_rows):
         if idx > 0:
             await asyncio.sleep(step_delay)
-        cid = ch["id"]
-        link = (ch.get("link") or "").strip()
-        chat_id = ch.get("chat_id")
+        qid = int(row["id"])
+        link = (row["link"] or "").strip()
+        if not link:
+            dead_confirmed.append((qid, "", "Empty link"))
+            continue
 
-        is_alive, detail = await check_channel_link_alive(link, bot=bot, chat_id=chat_id)
+        is_alive, detail = await check_channel_link_alive(link, bot=bot)
         if is_alive:
             alive_count += 1
-            _MONITOR_NOTIFIED_DEAD.pop(cid, None)
             continue
 
         low_detail = (detail or "").lower()
         if any(w in low_detail for w in transient_keywords):
             transient_skips += 1
-            # Back off politely when Telegram soft-throttles t.me previews
             await asyncio.sleep(15.0)
             continue
 
-        # Double-verify after short pause to rule out temporary hiccups
+        # Double-verify after short pause to avoid false deletion
         await asyncio.sleep(2.0)
-        is_alive2, detail2 = await check_channel_link_alive(link, bot=bot, chat_id=chat_id)
+        is_alive2, detail2 = await check_channel_link_alive(link, bot=bot)
         if is_alive2:
             alive_count += 1
-            _MONITOR_NOTIFIED_DEAD.pop(cid, None)
             continue
 
         low_detail2 = (detail2 or "").lower()
@@ -2973,61 +3108,279 @@ async def run_periodic_channel_link_check(bot) -> list[tuple[dict, str, list[int
             await asyncio.sleep(15.0)
             continue
 
-        dead_confirmed.append((ch, detail2 or detail))
+        dead_confirmed.append((qid, link, detail2 or detail or "Expired or banned"))
 
-    # Circuit breaker: if almost all checked channels fail simultaneously in one pass,
-    # treat as a server/Telegram network outage rather than sending a false alarm.
-    checked_count = len(ordered_channels) - transient_skips
+    # Circuit breaker: avoid deleting everything during a server/Telegram outage
+    checked_count = len(pending_rows) - transient_skips
     mass_failure = (
         (checked_count >= 4 and len(dead_confirmed) == checked_count)
         or (checked_count >= 10 and len(dead_confirmed) >= max(8, int(checked_count * 0.7)))
     )
     if mass_failure:
         logger.warning(
-            "[10M LINK MONITOR] %d/%d channels failed simultaneously — skipping alert (suspected t.me IP throttle or network outage).",
+            "[QUEUE CLEANER] %d/%d pending queue links failed simultaneously — skipping deletion (suspected throttle/outage).",
             len(dead_confirmed), checked_count,
         )
-        return []
+        return {"checked": len(pending_rows), "alive": alive_count, "deleted": [], "transient_skips": transient_skips}
 
-    now = time.time()
-    to_notify: list[tuple[dict, str, list[int]]] = []
-    for ch_dict, reason in dead_confirmed:
-        cid = ch_dict["id"]
-        # Re-check DB right before alerting in case admin deactivated it while the scan was running
-        fresh_ch = await asyncio.to_thread(db.get_channel, DB_PATH, cid)
-        if not fresh_ch or not row_get(fresh_ch, "is_active", 0):
-            _MONITOR_NOTIFIED_DEAD.pop(cid, None)
+    deleted_items: list[tuple[int, str, str]] = []
+    for qid, link, reason in dead_confirmed:
+        # Re-check row is still pending before deleting
+        fresh = await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, qid)
+        if not fresh or str(fresh["status"]) != "pending":
             continue
-        link = (ch_dict.get("link") or "").strip()
-        prev = _MONITOR_NOTIFIED_DEAD.get(cid)
-        if prev is None or prev[0] != link or (now - prev[1]) >= remind_after:
-            posts = await asyncio.to_thread(db.get_posts_for_channel_exact, DB_PATH, cid, link)
-            post_msg_ids = sorted({int(p["channel_msg_id"]) for p in posts if p["channel_msg_id"]})
-            to_notify.append((ch_dict, reason, post_msg_ids))
-            _MONITOR_NOTIFIED_DEAD[cid] = (link, now)
+        ok_del = await asyncio.to_thread(db.delete_queue_link, DB_PATH, qid)
+        if ok_del:
+            deleted_items.append((qid, link, reason))
+            logger.warning("[QUEUE CLEANER] Deleted expired pending queue link #%d (%s): %s", qid, link, reason)
 
-    logger.info(
-        "[10M LINK MONITOR] Pass summary: total=%d | alive=%d | dead=%d | rate_limited=%d | newly_alerted=%d",
-        len(ordered_channels), alive_count, len(dead_confirmed), transient_skips, len(to_notify),
-    )
+    if deleted_items and notify_admins:
+        await _notify_admins_deleted_queue_links(bot, deleted_items)
 
-    if to_notify:
-        await _notify_admins_of_dead_channels(bot, to_notify)
+    return {
+        "checked": len(pending_rows),
+        "alive": alive_count,
+        "deleted": deleted_items,
+        "transient_skips": transient_skips,
+    }
 
-    return to_notify
+
+async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) -> dict:
+    """
+    Single pass of the periodic 10-minute link health check:
+      1. Checks ALL pending links in `link_queue` — IMMEDIATELY DELETES any expired/banned
+         link from the queue and informs admins what was deleted.
+      2. Checks ALL posted/active channels (`channels WHERE is_active = 1` + `link_queue WHERE status = 'posted'`) —
+         DOES NOT auto-delete sent Main Channel posts; instead informs admins with full post
+         details (Channel No, Name, Target Channel, Msg ID, clickable Post Link) + 1-click Delete button.
+    """
+    async with _MONITOR_RUN_LOCK:
+        # 1. Clean expired pending queue links immediately
+        queue_res = await clean_expired_pending_queue_links(bot, notify_admins=True)
+
+        # 2. Gather all posted/active channels (deduplicated by canonical link key)
+        raw_channels = await asyncio.to_thread(db.get_active_channels, DB_PATH)
+        posted_q_rows = await asyncio.to_thread(db.get_posted_queue_links, DB_PATH)
+        default_main = await asyncio.to_thread(db.get_setting, DB_PATH, "main_channel_id") or MAIN_CHANNEL_ID
+
+        # Map canonical key -> posted queue metadata
+        q_by_key: dict[str, dict] = {}
+        q_by_cid: dict[int, dict] = {}
+        for qr in posted_q_rows:
+            qd = dict(qr)
+            q_link = (qd.get("link") or "").strip()
+            q_key = _canonical_telegram_link_key(q_link) or q_link
+            if q_key:
+                q_by_key[q_key] = qd
+            if qd.get("channel_id"):
+                q_by_cid[int(qd["channel_id"])] = qd
+
+        by_key: dict[str, dict] = {}
+        ordered_targets: list[dict] = []
+
+        # Active channels in `channels` table
+        for ch in sorted(raw_channels, key=lambda r: int(r["id"]), reverse=True):
+            if not row_get(ch, "is_active", 0):
+                continue
+            link = (row_get(ch, "link") or "").strip()
+            if not link:
+                continue
+            key = _canonical_telegram_link_key(link) or link
+            if key in by_key:
+                continue
+            cid = int(ch["id"])
+            q_match = q_by_cid.get(cid) or q_by_key.get(key)
+            entry = {
+                "channel_id": cid,
+                "queue_id": int(q_match["id"]) if q_match else None,
+                "name": (row_get(ch, "name") or (q_match.get("channel_name") if q_match else "") or f"Channel #{cid}").strip(),
+                "link": link,
+                "chat_id": row_get(ch, "chat_id"),
+                "target_channel": (q_match.get("target_channel") if q_match else "") or default_main,
+                "queue_msg_id": int(q_match["channel_msg_id"]) if (q_match and q_match.get("channel_msg_id")) else None,
+                "posted_at": (q_match.get("posted_at") if q_match else "") or "",
+            }
+            by_key[key] = entry
+            ordered_targets.append(entry)
+
+        # Any posted `link_queue` rows whose link isn't in active `channels`
+        for qr in posted_q_rows:
+            qd = dict(qr)
+            q_link = (qd.get("link") or "").strip()
+            if not q_link:
+                continue
+            key = _canonical_telegram_link_key(q_link) or q_link
+            if key in by_key:
+                continue
+            qid = int(qd["id"])
+            entry = {
+                "channel_id": int(qd["channel_id"]) if qd.get("channel_id") else None,
+                "queue_id": qid,
+                "name": (qd.get("channel_name") or f"Channel #{qid}").strip(),
+                "link": q_link,
+                "chat_id": None,
+                "target_channel": (qd.get("target_channel") or "").strip() or default_main,
+                "queue_msg_id": int(qd["channel_msg_id"]) if qd.get("channel_msg_id") else None,
+                "posted_at": str(qd.get("posted_at") or ""),
+            }
+            by_key[key] = entry
+            ordered_targets.append(entry)
+
+        ordered_targets.sort(key=lambda r: (r["queue_id"] or 999999, r["channel_id"] or 999999))
+
+        remind_after = int(os.getenv("CHANNEL_ALERT_REMIND_SECONDS", "3600"))
+        step_delay = float(os.getenv("CHANNEL_MONITOR_STEP_DELAY_SECONDS", "2.0"))
+        transient_keywords = ("rate limit", "connection error", "busy", "timeout", "timed out", "could not verify", "throttling")
+        dead_confirmed: list[tuple[dict, str]] = []
+        alive_count = 0
+        transient_skips = 0
+
+        for idx, item in enumerate(ordered_targets):
+            if idx > 0:
+                await asyncio.sleep(step_delay)
+            cid = item["channel_id"]
+            qid = item["queue_id"]
+            link = item["link"]
+            chat_id = item["chat_id"]
+
+            is_alive, detail = await check_channel_link_alive(link, bot=bot, chat_id=chat_id)
+            if is_alive:
+                alive_count += 1
+                if cid:
+                    _MONITOR_NOTIFIED_DEAD.pop(cid, None)
+                if qid:
+                    _MONITOR_NOTIFIED_QUEUE_DEAD.pop(qid, None)
+                continue
+
+            low_detail = (detail or "").lower()
+            if any(w in low_detail for w in transient_keywords):
+                transient_skips += 1
+                await asyncio.sleep(15.0)
+                continue
+
+            # Double-verify after short pause to rule out temporary hiccups
+            await asyncio.sleep(2.0)
+            is_alive2, detail2 = await check_channel_link_alive(link, bot=bot, chat_id=chat_id)
+            if is_alive2:
+                alive_count += 1
+                if cid:
+                    _MONITOR_NOTIFIED_DEAD.pop(cid, None)
+                if qid:
+                    _MONITOR_NOTIFIED_QUEUE_DEAD.pop(qid, None)
+                continue
+
+            low_detail2 = (detail2 or "").lower()
+            if any(w in low_detail2 for w in transient_keywords):
+                transient_skips += 1
+                await asyncio.sleep(15.0)
+                continue
+
+            dead_confirmed.append((item, detail2 or detail))
+
+        # Circuit breaker against mass network/throttle outages
+        checked_count = len(ordered_targets) - transient_skips
+        mass_failure = (
+            (checked_count >= 4 and len(dead_confirmed) == checked_count)
+            or (checked_count >= 10 and len(dead_confirmed) >= max(8, int(checked_count * 0.7)))
+        )
+        if mass_failure:
+            logger.warning(
+                "[10M LINK MONITOR] %d/%d posted channels failed simultaneously — skipping alert (suspected throttle/outage).",
+                len(dead_confirmed), checked_count,
+            )
+            return {
+                "queue_checked": queue_res["checked"],
+                "queue_deleted": len(queue_res["deleted"]),
+                "posted_checked": len(ordered_targets),
+                "posted_alerted": 0,
+                "deleted_items": queue_res["deleted"],
+                "alerted_items": [],
+            }
+
+        now = time.time()
+        to_notify: list[dict] = []
+        for item, reason in dead_confirmed:
+            cid = item["channel_id"]
+            qid = item["queue_id"]
+            link = item["link"]
+
+            # Re-verify record wasn't deactivated/deleted while scan was running
+            if cid:
+                fresh_ch = await asyncio.to_thread(db.get_channel, DB_PATH, cid)
+                if not fresh_ch or not row_get(fresh_ch, "is_active", 0):
+                    _MONITOR_NOTIFIED_DEAD.pop(cid, None)
+                    continue
+                prev = _MONITOR_NOTIFIED_DEAD.get(cid)
+            elif qid:
+                fresh_q = await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, qid)
+                if not fresh_q or str(fresh_q["status"]) != "posted":
+                    _MONITOR_NOTIFIED_QUEUE_DEAD.pop(qid, None)
+                    continue
+                prev = _MONITOR_NOTIFIED_QUEUE_DEAD.get(qid)
+            else:
+                prev = None
+
+            if force_remind or prev is None or prev[0] != link or (now - prev[1]) >= remind_after:
+                post_msg_ids_set: set[int] = set()
+                target_ch = item["target_channel"] or default_main
+                posted_at = item["posted_at"]
+                if item["queue_msg_id"]:
+                    post_msg_ids_set.add(int(item["queue_msg_id"]))
+                if cid:
+                    posts = await asyncio.to_thread(db.get_posts_for_channel_exact, DB_PATH, cid, link)
+                    for p in posts:
+                        if p["channel_msg_id"]:
+                            post_msg_ids_set.add(int(p["channel_msg_id"]))
+                        if not target_ch and p["target_channel"]:
+                            target_ch = str(p["target_channel"])
+                        if not posted_at and p["created_at"]:
+                            posted_at = str(p["created_at"])
+
+                alert_entry = {
+                    "channel_id": cid,
+                    "queue_id": qid,
+                    "name": item["name"],
+                    "link": link,
+                    "reason": reason,
+                    "post_msg_ids": sorted(post_msg_ids_set, reverse=True),
+                    "target_channel": target_ch,
+                    "posted_at": posted_at,
+                }
+                to_notify.append(alert_entry)
+                if cid:
+                    _MONITOR_NOTIFIED_DEAD[cid] = (link, now)
+                if qid:
+                    _MONITOR_NOTIFIED_QUEUE_DEAD[qid] = (link, now)
+
+        logger.info(
+            "[10M LINK MONITOR] Pass summary: queue_checked=%d (auto_deleted=%d) | posted_checked=%d | alive=%d | dead=%d | alerted=%d",
+            queue_res["checked"], len(queue_res["deleted"]),
+            len(ordered_targets), alive_count, len(dead_confirmed), len(to_notify),
+        )
+
+        if to_notify:
+            await _notify_admins_of_dead_channels(bot, to_notify)
+
+        return {
+            "queue_checked": queue_res["checked"],
+            "queue_deleted": len(queue_res["deleted"]),
+            "posted_checked": len(ordered_targets),
+            "posted_alerted": len(to_notify),
+            "deleted_items": queue_res["deleted"],
+            "alerted_items": to_notify,
+        }
 
 
 async def channel_link_monitor_worker(bot) -> None:
     """
-    Background job running every 10 minutes (600s) using the exact same /checklinks validation logic.
-    Runs an initial pass shortly after startup (20s) and every 10 minutes thereafter.
-    Never auto-deactivates links or auto-deletes posts — sends an admin mention alert with
-    Open, Re-check, and 'Deactivate & Delete Post' action buttons.
+    Background job running every 10 minutes (600s):
+      - Pending links in `link_queue`: auto-deletes expired/banned links immediately.
+      - Posted channels: sends mention alert to admin with full post details & 1-click Delete button.
     """
     startup_delay = int(os.getenv("CHANNEL_MONITOR_STARTUP_DELAY_SECONDS", "20"))
     check_interval = int(os.getenv("CHANNEL_MONITOR_INTERVAL_SECONDS", "600"))
     logger.info(
-        "10-minute channel link monitor job started (initial_delay=%ds, interval=%ds, alert-only — admin controls deactivation & post deletion).",
+        "10-minute link monitor started (initial_delay=%ds, interval=%ds — auto-deletes expired queue links; alerts admin with post details for posted channels).",
         startup_delay, check_interval,
     )
     first_run = True
@@ -3035,14 +3388,14 @@ async def channel_link_monitor_worker(bot) -> None:
         try:
             await asyncio.sleep(startup_delay if first_run else check_interval)
             first_run = False
-            alerted = await run_periodic_channel_link_check(bot)
-            if alerted:
+            res = await run_periodic_channel_link_check(bot)
+            if res["queue_deleted"] or res["posted_alerted"]:
                 logger.warning(
-                    "[10M LINK MONITOR] Alerted admins about %d expired/banned channel(s) (no auto-deactivation or auto-delete).",
-                    len(alerted),
+                    "[10M LINK MONITOR] Auto-deleted %d expired queued link(s); alerted admins about %d expired posted channel(s).",
+                    res["queue_deleted"], res["posted_alerted"],
                 )
             else:
-                logger.info("[10M LINK MONITOR] Periodic check complete — no new expired/banned channels.")
+                logger.info("[10M LINK MONITOR] Periodic check complete — all queued & posted links healthy.")
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -3893,6 +4246,7 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             "• /add_links — Send a batch of channel links in one shot (saved with numbering #1, #2, #3...)\n"
             "• /queue — View pending/posted numbered links &amp; pause/resume hourly auto-poster\n"
             "• /postnow [num] — Immediately inspect &amp; post the next queued link (or #num)\n"
+            "• /checkexpired — Scan pending queue (auto-delete expired) &amp; posted channels (alert with post details)\n"
             "• /dellink &lt;num&gt; — Remove a numbered link from the queue\n"
             "• /setinterval &lt;min&gt; — Set auto-post interval in minutes (default: 60 = 1 hour)\n"
             "• /post — Manually create &amp; publish a channel post\n"
@@ -3989,6 +4343,12 @@ async def _save_batch_links_and_reply(
         reply_markup=kb,
         disable_web_page_preview=True,
     )
+    # Trigger a non-blocking background sweep so any expired link in the newly added batch is deleted immediately
+    if added:
+        async def _bg_clean_after_add(bot_obj):
+            async with _MONITOR_RUN_LOCK:
+                await clean_expired_pending_queue_links(bot_obj, notify_admins=True)
+        asyncio.create_task(_bg_clean_after_add(ctx.bot))
     return ConversationHandler.END
 
 
@@ -4082,7 +4442,10 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
 
     toggle_label = "⏸️ Pause Hourly Auto-Post" if enabled else "▶️ Resume Hourly Auto-Post"
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🚀 Post Next Link Now", callback_data="queue_act:post_next")],
+        [
+            InlineKeyboardButton("🚀 Post Next Link Now", callback_data="queue_act:post_next"),
+            InlineKeyboardButton("🔍 Check Expired Now", callback_data="queue_act:check_expired"),
+        ],
         [
             InlineKeyboardButton(toggle_label, callback_data="queue_act:toggle_auto"),
             InlineKeyboardButton("🔄 Refresh", callback_data="queue_act:refresh"),
@@ -4176,6 +4539,27 @@ async def cmd_setinterval(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
+async def cmd_checkexpired(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command /checkexpired — immediately scan pending queue (auto-delete expired) & posted channels (alert with post details)."""
+    if not is_admin(update.effective_user.id):
+        return
+    status_msg = await update.message.reply_text(
+        "🔍 <b>Scanning pending queue links &amp; posted channels…</b>\n"
+        "• Expired pending queue links will be <b>deleted immediately</b>.\n"
+        "• Expired already-posted channels will trigger an <b>alert with full post details</b> so you can delete them.",
+        parse_mode=ParseMode.HTML,
+    )
+    res = await run_periodic_channel_link_check(ctx.bot, force_remind=True)
+    await status_msg.edit_text(
+        f"✅ <b>Expired Link Scan Complete!</b>\n\n"
+        f"📥 <b>Pending Queue Scanned:</b> <b>{res['queue_checked']}</b>\n"
+        f"🗑️ <b>Expired Queue Links Auto-Deleted:</b> <b>{res['queue_deleted']}</b>\n"
+        f"📢 <b>Posted Channels Scanned:</b> <b>{res['posted_checked']}</b>\n"
+        f"🚨 <b>Expired Posted Channels Alerted:</b> <b>{res['posted_alerted']}</b>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle inline queue control buttons (Post Next Now, Pause/Resume, Refresh)."""
     query = update.callback_query
@@ -4214,6 +4598,25 @@ async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
                 text=f"❌ <b>Could not post next link:</b> <code>{html.escape(msg_info)}</code>",
                 parse_mode=ParseMode.HTML,
             )
+        text, kb = await asyncio.to_thread(_build_queue_dashboard)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            pass
+    elif action == "check_expired":
+        await query.answer("🔍 Scanning pending queue & posted channels...")
+        res = await run_periodic_channel_link_check(ctx.bot, force_remind=True)
+        await ctx.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=(
+                f"✅ <b>Expired Link Scan Complete!</b>\n\n"
+                f"📥 <b>Pending Queue Scanned:</b> <b>{res['queue_checked']}</b>\n"
+                f"🗑️ <b>Expired Queue Links Auto-Deleted:</b> <b>{res['queue_deleted']}</b>\n"
+                f"📢 <b>Posted Channels Scanned:</b> <b>{res['posted_checked']}</b>\n"
+                f"🚨 <b>Expired Posted Channels Alerted:</b> <b>{res['posted_alerted']}</b>"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
         text, kb = await asyncio.to_thread(_build_queue_dashboard)
         try:
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
@@ -6185,6 +6588,7 @@ async def post_init(app: Application) -> None:
         BotCommand("add_links", "Save a batch of channel links in DB queue (numbered)"),
         BotCommand("queue", "View numbered link queue & hourly auto-poster controls"),
         BotCommand("postnow", "Immediately inspect & post the next queued link"),
+        BotCommand("checkexpired", "Check queue (auto-delete expired) & posted channels"),
         BotCommand("dellink", "Remove a numbered link from the queue"),
         BotCommand("setinterval", "Set hourly auto-post interval in minutes (default 60)"),
         BotCommand("post", "Manually create & broadcast a post to Main Channel"),
@@ -6483,6 +6887,7 @@ def main() -> None:
     # Admin commands (including batch link queue & hourly auto-poster)
     app.add_handler(CommandHandler(["queue", "links", "listlinks"], cmd_queue))
     app.add_handler(CommandHandler(["postnow", "postnext"], cmd_postnow))
+    app.add_handler(CommandHandler(["checkexpired", "checkqueue", "scanexpired"], cmd_checkexpired))
     app.add_handler(CommandHandler(["dellink", "removelink"], cmd_dellink))
     app.add_handler(CommandHandler("setinterval",    cmd_setinterval))
     app.add_handler(CommandHandler("mandatory",      cmd_mandatory))
@@ -6510,6 +6915,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(cb_buy_channel,   pattern=r"^buy:"))
     app.add_handler(CallbackQueryHandler(cb_del_channel,   pattern=r"^del_channel:"))
     app.add_handler(CallbackQueryHandler(cb_deactivate_and_delete_channel, pattern=r"^deactivate_del_ch:"))
+    app.add_handler(CallbackQueryHandler(cb_deactivate_and_delete_queue_post, pattern=r"^deactivate_del_q:"))
     app.add_handler(CallbackQueryHandler(cb_recheck_channel, pattern=r"^recheck_ch:"))
     app.add_handler(CallbackQueryHandler(cb_reactivate_channel, pattern=r"^reactivate_(?:ch|text):"))
     app.add_handler(CallbackQueryHandler(cb_del_fwd_post,  pattern=r"^del_fwd_post:"))
