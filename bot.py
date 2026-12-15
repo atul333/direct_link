@@ -401,22 +401,32 @@ def build_channel_post_caption(
     videos: str = "",
     photos: str = "",
     *,
+    channel_number: Optional[int] = None,
     custom_text: str = "",
 ) -> str:
     """
-    Build the Main Channel post text with bold Channel Name (Videos/Photos removed
-    because Telegram hides media counters on private t.me/+ invite links).
+    Build a high-converting, attractive Main Channel post featuring bold Channel Number
+    (#1, #2, #3...) and bold Channel Name.
     """
     safe_name = html.escape((channel_name or "VIP Channel").strip())
+    num_int = int(channel_number) if channel_number is not None else 0
+    num_tag = f"#{num_int}" if num_int > 0 else "VIP"
+    accent = _ADULT_MENU_EMOJIS[(max(1, num_int) - 1) % len(_ADULT_MENU_EMOJIS)]
 
-    header = "<blockquote><b>🔥 EXCLUSIVE CHANNEL DROP 🔥</b></blockquote>\n"
+    header = f"<blockquote><b>{accent} EXCLUSIVE VIP CHANNEL DROP • {num_tag} 🔥</b></blockquote>\n"
     if custom_text:
         header += f"<blockquote>{custom_text}</blockquote>\n"
 
+    num_line = f"✨ <b>Channel No:</b> <b>#{num_int}</b>\n" if num_int > 0 else ""
+
     return (
         f"{header}"
-        f"<blockquote>📛 <b>Channel Name:</b> <b>{safe_name}</b></blockquote>\n"
-        f"👇 <b>Tap the button below to get the final channel link:</b>"
+        f"<blockquote>{num_line}"
+        f"📛 <b>Channel Name:</b> <b>{safe_name}</b>\n"
+        f"💎 <b>Access:</b> <b>100% FREE • Instant Unlock</b>\n"
+        f"🔥 <b>Collection:</b> <b>Exclusive Private Content • Fresh Uploads</b>\n"
+        f"✅ <b>Link Status:</b> <b>Verified &amp; Working Now</b></blockquote>\n"
+        f"<blockquote>👇 <b>Tap the button below to unlock the final channel link instantly!</b></blockquote>"
     )
 
 
@@ -426,26 +436,34 @@ def build_bot_shortener_delivery_card(
     photos: str = "",
     vplink_url: str = "",
     arolink_url: str = "",
+    *,
+    channel_number: Optional[int] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """
-    Build the inside-bot message showing bold Channel Name
-    and BOTH shortener buttons (VPLinks + AroLinks) to get the final channel link.
+    Build the attractive inside-bot unlock card showing bold Channel Number,
+    bold Channel Name, and BOTH shortener buttons (VPLinks + AroLinks).
     """
     safe_name = html.escape((channel_name or "VIP Channel").strip())
+    num_int = int(channel_number) if channel_number is not None else 0
+    num_badge = f" #{num_int}" if num_int > 0 else ""
+    num_line = f"✨ <b>Channel No:</b> <b>#{num_int}</b>\n" if num_int > 0 else ""
 
     text = (
-        f"<blockquote>📛 <b>Channel Name:</b> <b>{safe_name}</b></blockquote>\n"
-        f"<blockquote>🔓 <b>Tap any button below to get your Final Channel Link:</b>\n"
-        f"• <i>Both VPLinks and AroLinks open the exact same channel — choose either link!</i>\n"
+        f"<blockquote><b>🔓 CHANNEL{num_badge} READY TO UNLOCK 🚀</b></blockquote>\n"
+        f"<blockquote>{num_line}"
+        f"📛 <b>Channel Name:</b> <b>{safe_name}</b>\n"
+        f"✅ <b>Status:</b> <b>Verified Active Link</b></blockquote>\n"
+        f"<blockquote>🔗 <b>Choose either server below to get your Final Channel Link:</b>\n"
+        f"• <i>Both VPLinks &amp; AroLinks open the exact same channel — pick whichever opens faster!</i>\n"
         f"──────────────────────────\n"
         f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
     )
 
     rows: list[list[InlineKeyboardButton]] = []
     if vplink_url and vplink_url.startswith("http"):
-        rows.append([InlineKeyboardButton("🔗 Get Final Link — VPLinks 🚀", url=vplink_url)])
+        rows.append([InlineKeyboardButton("🔗 Get Final Link — Server 1 (VPLinks) 🚀", url=vplink_url)])
     if arolink_url and arolink_url.startswith("http"):
-        rows.append([InlineKeyboardButton("🔗 Get Final Link — AroLinks 🚀", url=arolink_url)])
+        rows.append([InlineKeyboardButton("🔗 Get Final Link — Server 2 (AroLinks) 🚀", url=arolink_url)])
     rows.append([InlineKeyboardButton("🛍️ Browse All Channels", callback_data="back_menu")])
     return text, InlineKeyboardMarkup(rows)
 
@@ -1341,11 +1359,11 @@ async def publish_queued_link(
                 await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **ch_short_updates)
         invalidate_channel_cache()
 
-        # 4. Build Main Channel post (bold Channel Name, Videos, Photos + 1 button -> bot ?start=q_<qid>)
-        post_text = build_channel_post_caption(ch_name, videos_str, photos_str)
+        # 4. Build attractive Main Channel post (bold Channel No #N + Channel Name + 1 button -> bot ?start=q_<qid>)
+        post_text = build_channel_post_caption(ch_name, videos_str, photos_str, channel_number=qid)
         deep_link = f"https://t.me/{BOT_USERNAME}?start=q_{qid}"
         post_markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔗 Get Channel Link 🔓", url=deep_link)]
+            [InlineKeyboardButton(f"🔓 Get Channel #{qid} Link Now 🚀", url=deep_link)]
         ])
 
         try:
@@ -2510,11 +2528,12 @@ async def republish_channel_post(
         ch_name,
         videos_val,
         photos_val,
+        channel_number=channel_id,
         custom_text=custom_text,
     )
     channel_keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(
-            "🔗 Get Channel Link 🔓",
+            f"🔓 Get Channel #{channel_id} Link Now 🚀",
             url=f"https://t.me/{bot_username}?start=c_{channel_id}",
         )]
     ])
@@ -3669,6 +3688,7 @@ async def _deliver_channel_shortener_links(
         photos=photos,
         vplink_url=vp_url,
         arolink_url=ar_url,
+        channel_number=queue_id if queue_id is not None else channel_id,
     )
     if edit_query is not None:
         try:
@@ -5645,10 +5665,12 @@ async def render_post_preview(message, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         ch_name,
         videos_val,
         photos_val,
+        channel_number=int(ch_id) if str(ch_id).isdigit() else None,
         custom_text=custom_text,
     )
+    btn_num = f" #{ch_id}" if ch_id else ""
     preview_kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔗 Get Channel Link 🔓", url=f"https://t.me/{bot_username}?start=c_{ch_id}")]
+        [InlineKeyboardButton(f"🔓 Get Channel{btn_num} Link Now 🚀", url=f"https://t.me/{bot_username}?start=c_{ch_id}")]
     ])
     if photo_file_id and len(preview_caption) > 1024:
         preview_caption = preview_caption[:1020] + "..."
@@ -5767,7 +5789,7 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
     bot_username = BOT_USERNAME
     channel_keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(
-            "🔗 Get Channel Link 🔓",
+            f"🔓 Get Channel #{channel_id} Link Now 🚀",
             url=f"https://t.me/{bot_username}?start=c_{channel_id}",
         )]
     ])
