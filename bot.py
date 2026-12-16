@@ -1,12 +1,12 @@
 """
-bot.py — Channel Link Provider Bot (Batch Queue + Hourly Auto-Poster + VPLinks & AroLinks)
+bot.py — Channel Link Provider Bot (Batch Queue + 3-Hour Auto-Poster + VPLinks & AroLinks)
 
 Admin commands:
   /add_links      — Save a batch of channel links into DB queue with sequential numbering (#1, #2, #3...)
-  /queue          — View pending/posted numbered links & control hourly auto-posting
+  /queue          — View pending/posted numbered links & control 3-hour auto-posting
   /postnow        — Immediately inspect & publish the next queued link to Main Channel
   /dellink        — Remove a numbered link from the queue
-  /setinterval    — Configure auto-post interval in minutes (default: 60 = 1 hour)
+  /setinterval    — Configure auto-post interval in minutes (default: 180 = 3 hours)
   /post           — Manually create & publish a post to Main Channel
   /posts          — List published broadcast posts
   /setmainchannel — Set default channel for broadcasts
@@ -82,7 +82,7 @@ VPLINK_API_TOKEN           = os.getenv("VPLINK_API_TOKEN", "").strip()
 VPLINK_API_URL             = os.getenv("VPLINK_API_URL", shorteners.DEFAULT_VPLINK_API_URL).strip()
 AROLINK_API_TOKEN          = os.getenv("AROLINK_API_TOKEN", "").strip()
 AROLINK_API_URL            = os.getenv("AROLINK_API_URL", shorteners.DEFAULT_AROLINK_API_URL).strip()
-AUTO_POST_INTERVAL_MINUTES = max(1, int(os.getenv("AUTO_POST_INTERVAL_MINUTES", "60") or "60"))
+AUTO_POST_INTERVAL_MINUTES = max(1, int(os.getenv("AUTO_POST_INTERVAL_MINUTES", "180") or "180"))
 ADMIN_IDS                  = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 DB_PATH                    = os.getenv("DATABASE_PATH", "bot_data.db")
 BROADCAST_DELAY    = float(os.getenv("BROADCAST_DELAY", "0.05"))
@@ -396,6 +396,52 @@ async def get_or_create_shortened_links(
         return vp_url, ar_url
 
 
+_SPOTLIGHT_EMBLEMS = [
+    "👑", "💎", "🌹", "⚡", "✨", "🎯",
+    "🌟", "🏆", "💫", "🔮", "🎀", "💠",
+]
+
+_TITLE_LOWER_CONNECTORS = {
+    "a", "an", "and", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with",
+}
+
+
+def _stylize_channel_name_spotlight(raw_name: str) -> str:
+    """
+    Convert plain ASCII letters/digits in a channel name into Unicode Mathematical Bold
+    Serif so the Channel Name renders in a visually distinct, eye-catching typeface
+    separate from all surrounding Telegram sans-serif instructions.
+    Non-Latin scripts, emojis, and already-stylized Unicode characters pass through untouched.
+    """
+    text = re.sub(r"\s+", " ", (raw_name or "VIP Channel").strip())
+    if not text:
+        text = "VIP Channel"
+
+    # Smart-capitalize plain all-lowercase ASCII words (e.g. "Newly merried" -> "Newly Merried")
+    # while preserving mixed-case/uppercase brand names (e.g. "oiMALIBOGonly", "XXX DESI").
+    tokens = text.split(" ")
+    normalized_tokens: list[str] = []
+    for idx, tok in enumerate(tokens):
+        if tok.isascii() and tok.isalpha() and tok.islower():
+            if idx == 0 or (len(tok) > 1 and tok not in _TITLE_LOWER_CONNECTORS):
+                tok = tok[0].upper() + tok[1:]
+        normalized_tokens.append(tok)
+    pretty = " ".join(normalized_tokens)
+
+    out: list[str] = []
+    for ch in pretty:
+        code = ord(ch)
+        if 0x41 <= code <= 0x5A:      # A-Z -> 𝐀-𝐙
+            out.append(chr(0x1D400 + (code - 0x41)))
+        elif 0x61 <= code <= 0x7A:    # a-z -> 𝐚-𝐳
+            out.append(chr(0x1D41A + (code - 0x61)))
+        elif 0x30 <= code <= 0x39:    # 0-9 -> 𝟎-𝟗
+            out.append(chr(0x1D7CE + (code - 0x30)))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def build_channel_post_caption(
     channel_name: str,
     videos: str = "",
@@ -405,28 +451,27 @@ def build_channel_post_caption(
     custom_text: str = "",
 ) -> str:
     """
-    Build a high-converting, attractive Main Channel post featuring bold Channel Number
-    (#1, #2, #3...) and bold Channel Name.
+    Build a high-converting Main Channel post where the Channel Name is isolated in the
+    ONLY spotlight blockquote with unique Mathematical Bold Serif + bold + underline
+    styling and rotating framing emblems, while all instructions stay visually quieter
+    outside the spotlight card so user attention goes straight to the Channel Name.
     """
-    safe_name = html.escape((channel_name or "VIP Channel").strip())
     num_int = int(channel_number) if channel_number is not None else 0
     num_tag = f"#{num_int}" if num_int > 0 else "VIP"
     accent = _ADULT_MENU_EMOJIS[(max(1, num_int) - 1) % len(_ADULT_MENU_EMOJIS)]
+    emblem = _SPOTLIGHT_EMBLEMS[(max(1, num_int) - 1) % len(_SPOTLIGHT_EMBLEMS)]
+    styled_name = html.escape(_stylize_channel_name_spotlight(channel_name))
 
-    header = f"<blockquote><b>{accent} EXCLUSIVE VIP CHANNEL DROP • {num_tag} 🔥</b></blockquote>\n"
-    if custom_text:
-        header += f"<blockquote>{custom_text}</blockquote>\n"
-
-    num_line = f"✨ <b>Channel No:</b> <b>#{num_int}</b>\n" if num_int > 0 else ""
+    extra_block = f"\n{custom_text.strip()}\n" if custom_text and custom_text.strip() else ""
 
     return (
-        f"{header}"
-        f"<blockquote>{num_line}"
-        f"📛 <b>Channel Name:</b> <b>{safe_name}</b>\n"
-        f"💎 <b>Access:</b> <b>100% FREE • Instant Unlock</b>\n"
-        f"🔥 <b>Collection:</b> <b>Exclusive Private Content • Fresh Uploads</b>\n"
-        f"✅ <b>Link Status:</b> <b>Verified &amp; Working Now</b></blockquote>\n"
-        f"<blockquote>👇 <b>Tap the button below to unlock the final channel link instantly!</b></blockquote>"
+        f"{accent} <b>NEW VIP DROP  •  {num_tag}</b>\n\n"
+        f"<blockquote><i>✦ CHANNEL NAME ✦</i>\n"
+        f"{emblem} <b><u>{styled_name}</u></b> {emblem}</blockquote>\n"
+        f"{extra_block}\n"
+        f"<i>💎 100% Free Access  •  Exclusive Private Collection</i>\n"
+        f"<i>✅ Link Verified &amp; Working Now</i>\n\n"
+        f"👇 <i>Tap the button below to unlock the final channel link:</i>"
     )
 
 
@@ -440,23 +485,22 @@ def build_bot_shortener_delivery_card(
     channel_number: Optional[int] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """
-    Build the attractive inside-bot unlock card showing bold Channel Number,
-    bold Channel Name, and BOTH shortener buttons (VPLinks + AroLinks).
+    Build the inside-bot unlock card with the same standalone spotlight Channel Name
+    styling and BOTH shortener buttons (VPLinks + AroLinks).
     """
-    safe_name = html.escape((channel_name or "VIP Channel").strip())
     num_int = int(channel_number) if channel_number is not None else 0
     num_badge = f" #{num_int}" if num_int > 0 else ""
-    num_line = f"✨ <b>Channel No:</b> <b>#{num_int}</b>\n" if num_int > 0 else ""
+    emblem = _SPOTLIGHT_EMBLEMS[(max(1, num_int) - 1) % len(_SPOTLIGHT_EMBLEMS)]
+    styled_name = html.escape(_stylize_channel_name_spotlight(channel_name))
 
     text = (
-        f"<blockquote><b>🔓 CHANNEL{num_badge} READY TO UNLOCK 🚀</b></blockquote>\n"
-        f"<blockquote>{num_line}"
-        f"📛 <b>Channel Name:</b> <b>{safe_name}</b>\n"
-        f"✅ <b>Status:</b> <b>Verified Active Link</b></blockquote>\n"
-        f"<blockquote>🔗 <b>Choose either server below to get your Final Channel Link:</b>\n"
-        f"• <i>Both VPLinks &amp; AroLinks open the exact same channel — pick whichever opens faster!</i>\n"
+        f"🔓 <b>CHANNEL{num_badge} READY TO UNLOCK</b> 🚀\n\n"
+        f"<blockquote><i>✦ CHANNEL NAME ✦</i>\n"
+        f"{emblem} <b><u>{styled_name}</u></b> {emblem}</blockquote>\n\n"
+        f"<i>✅ Verified Active Link — choose either server below to get your final link:</i>\n"
+        f"<i>• Both VPLinks &amp; AroLinks open the exact same channel (pick whichever opens faster).</i>\n"
         f"──────────────────────────\n"
-        f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
+        f"🏆 <i>Admin - {ADMIN_CONTACT}</i>"
     )
 
     rows: list[list[InlineKeyboardButton]] = []
@@ -1195,7 +1239,7 @@ async def send_protected_channel_link(bot, user_id: int, channel: db.sqlite3.Row
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# HOURLY BATCH LINK QUEUE AUTO-POSTER (VPLinks + AroLinks)
+# 3-HOUR BATCH LINK QUEUE AUTO-POSTER (VPLinks + AroLinks)
 # ──────────────────────────────────────────────────────────────────────────────
 
 _QUEUE_POST_LOCK = asyncio.Lock()
@@ -1206,6 +1250,19 @@ def get_auto_post_interval_minutes() -> int:
     if raw and str(raw).strip().isdigit():
         return max(1, int(str(raw).strip()))
     return max(1, AUTO_POST_INTERVAL_MINUTES)
+
+
+def format_interval_label(minutes: int) -> str:
+    """Format an auto-post interval cleanly (e.g. 180 -> '3 hours (180 min)')."""
+    mins = max(1, int(minutes))
+    if mins >= 60 and mins % 60 == 0:
+        hrs = mins // 60
+        unit = "hour" if hrs == 1 else "hours"
+        return f"{hrs} {unit} ({mins} min)"
+    if mins > 60:
+        hrs, rem = divmod(mins, 60)
+        return f"{hrs}h {rem}m ({mins} min)"
+    return f"{mins} min"
 
 
 def is_auto_post_enabled() -> bool:
@@ -1439,13 +1496,13 @@ async def publish_queued_link(
 
 async def hourly_link_queue_poster_worker(bot: Bot) -> None:
     """
-    Background scheduler: posts queued links from `link_queue` one by one every 1 hour
-    (configurable via /setinterval, default 60 minutes).
+    Background scheduler: posts queued links from `link_queue` one by one every 3 hours
+    (configurable via /setinterval, default 180 minutes).
     Persists `last_queue_post_ts` in SQLite settings so restarts never double-post.
     """
     logger.info(
-        "Hourly Link Queue Auto-Poster started (interval=%d min, Telethon=%s).",
-        get_auto_post_interval_minutes(),
+        "Batch Link Queue Auto-Poster started (interval=%s, Telethon=%s).",
+        format_interval_label(get_auto_post_interval_minutes()),
         "ON" if inspector.is_telethon_configured() else "web-fallback",
     )
     # Short startup settle delay so bot profile & DB are fully initialized
@@ -1476,7 +1533,7 @@ async def hourly_link_queue_poster_worker(bot: Bot) -> None:
                             break
             await asyncio.sleep(30)
         except asyncio.CancelledError:
-            logger.info("Hourly Link Queue Auto-Poster stopped.")
+            logger.info("Batch Link Queue Auto-Poster stopped.")
             break
         except Exception as exc:
             logger.error("Error in hourly_link_queue_poster_worker: %s", exc)
@@ -4075,7 +4132,7 @@ async def _deliver_channel_shortener_links(
 
 
 async def handle_start_queue_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, queue_id: int) -> None:
-    """Handle user tapping 'Get Channel Link' on an hourly Main Channel post (?start=q_<id>)."""
+    """Handle user tapping 'Get Channel Link' on an auto-posted Main Channel drop (?start=q_<id>)."""
     q_row = await db_get_queue_link(queue_id)
     if not q_row:
         await reply_or_send_text(
@@ -4246,7 +4303,7 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "<blockquote><b>📖 BOT INSTRUCTIONS &amp; USER GUIDE 📖</b></blockquote>\n"
         "<blockquote>Welcome to the automated <b>Channel Link Provider</b>! Here is your complete guide:\n\n"
         "🔗 <b>HOW TO GET ANY CHANNEL LINK:</b>\n"
-        "1️⃣ <b>Browse:</b> Open /menu or tap <b>'Get Channel Link'</b> on any hourly channel post.\n"
+        "1️⃣ <b>Browse:</b> Open /menu or tap <b>'Get Channel Link'</b> on any channel post.\n"
         "2️⃣ <b>Choose Link Server:</b> Tap either the <b>VPLinks</b> or <b>AroLinks</b> button.\n"
         "3️⃣ <b>Unlock:</b> Complete the short verification page and join the final channel immediately!</blockquote>\n"
         "<blockquote>📌 <b>AVAILABLE USER COMMANDS:</b>\n"
@@ -4261,11 +4318,11 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         admin_section = (
             "\n<blockquote>👑 <b>ADMIN COMMANDS &amp; BATCH QUEUE:</b>\n"
             "• /add_links — Send a batch of channel links in one shot (saved with numbering #1, #2, #3...)\n"
-            "• /queue — View pending/posted numbered links &amp; pause/resume hourly auto-poster\n"
+            "• /queue — View pending/posted numbered links &amp; pause/resume 3-hour auto-poster\n"
             "• /postnow [num] — Immediately inspect &amp; post the next queued link (or #num)\n"
             "• /checkexpired — Scan pending queue (auto-delete expired) &amp; posted channels (alert with post details)\n"
             "• /dellink &lt;num&gt; — Remove a numbered link from the queue\n"
-            "• /setinterval &lt;min&gt; — Set auto-post interval in minutes (default: 60 = 1 hour)\n"
+            "• /setinterval &lt;min&gt; — Set auto-post interval in minutes (default: 180 = 3 hours)\n"
             "• /post — Manually create &amp; publish a channel post\n"
             "• /posts — View recent broadcast posts\n"
             "• /setmainchannel — Set default Main Channel for auto-posts\n"
@@ -4327,7 +4384,7 @@ async def _save_batch_links_and_reply(
         f"📥 <b>Newly Added:</b> <b>{len(added)}</b> • "
         f"🔁 <b>Duplicates Skipped:</b> <b>{len(dups)}</b>\n"
         f"📋 <b>Total Pending in Queue:</b> <b>{counts['pending']}</b> "
-        f"(Posted: {counts['posted']} | Auto-Post: Every <b>{interval_min} min</b>)\n"
+        f"(Posted: {counts['posted']} | Auto-Post: Every <b>{format_interval_label(interval_min)}</b>)\n"
     )
 
     if added:
@@ -4387,7 +4444,7 @@ async def cmd_add_links(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         "Send your <b>batch of Telegram channel links in one shot</b> (one per line or separated by spaces).\n\n"
         "✅ Each link will be saved one by one in the database with sequential numbering (<b>#1, #2, #3…</b>).\n"
         f"⏱️ The bot automatically extracts the <b>Channel Name</b>, "
-        f"generates both <b>VPLinks</b> &amp; <b>AroLinks</b>, and posts <b>1 link every {get_auto_post_interval_minutes()} min</b>!\n\n"
+        f"generates both <b>VPLinks</b> &amp; <b>AroLinks</b>, and posts <b>1 link every {format_interval_label(get_auto_post_interval_minutes())}</b>!\n\n"
         f"📊 Currently pending in queue: <b>{counts['pending']}</b>\n"
         "Type /cancel anytime to abort.",
         parse_mode=ParseMode.HTML,
@@ -4426,6 +4483,10 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
         rem = max(0, int((last_ts + interval_min * 60) - time.time()))
         if rem == 0:
             next_run_str = "Due now (within 30s)"
+        elif rem >= 3600:
+            hrs, rem_s = divmod(rem, 3600)
+            mins = rem_s // 60
+            next_run_str = f"in {hrs}h {mins}m"
         else:
             mins, secs = divmod(rem, 60)
             next_run_str = f"in {mins}m {secs}s"
@@ -4435,10 +4496,10 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
     ar_ok = "✅" if shortener.arolink_configured else "❌"
 
     lines = [
-        "<blockquote><b>📋 Batch Link Queue &amp; Hourly Auto-Poster</b></blockquote>",
+        "<blockquote><b>📋 Batch Link Queue &amp; Auto-Poster</b></blockquote>",
         "<blockquote>"
         f"⏳ <b>Pending:</b> <b>{counts['pending']}</b> | ✅ <b>Posted:</b> <b>{counts['posted']}</b> | ❌ <b>Expired:</b> <b>{counts['expired']}</b>\n"
-        f"⏱️ <b>Auto-Post:</b> {'🟢 ON' if enabled else '⏸️ PAUSED'} (Every <b>{interval_min} min</b>) • Next: <b>{next_run_str}</b>\n"
+        f"⏱️ <b>Auto-Post:</b> {'🟢 ON' if enabled else '⏸️ PAUSED'} (Every <b>{format_interval_label(interval_min)}</b>) • Next: <b>{next_run_str}</b>\n"
         f"🔗 <b>Shorteners:</b> VPLinks {vp_ok} • AroLinks {ar_ok}</blockquote>",
     ]
 
@@ -4457,7 +4518,7 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
     else:
         lines.append("<blockquote><i>Queue is empty. Use /add_links to add a batch of channel links!</i></blockquote>")
 
-    toggle_label = "⏸️ Pause Hourly Auto-Post" if enabled else "▶️ Resume Hourly Auto-Post"
+    toggle_label = "⏸️ Pause Auto-Post" if enabled else "▶️ Resume Auto-Post"
     kb = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🚀 Post Next Link Now", callback_data="queue_act:post_next"),
@@ -4472,7 +4533,7 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def cmd_queue(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin command /queue — view numbered pending links and hourly auto-poster controls."""
+    """Admin command /queue — view numbered pending links and auto-poster controls."""
     if not is_admin(update.effective_user.id):
         return
     text, kb = await asyncio.to_thread(_build_queue_dashboard)
@@ -4538,20 +4599,20 @@ async def cmd_dellink(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_setinterval(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin command /setinterval <minutes> — configure hourly auto-poster interval (default 60 min)."""
+    """Admin command /setinterval <minutes> — configure auto-poster interval (default 180 min = 3 hours)."""
     if not is_admin(update.effective_user.id):
         return
     if not ctx.args or not ctx.args[0].strip().isdigit():
         await update.message.reply_text(
-            f"⏱️ Current auto-post interval: <b>{get_auto_post_interval_minutes()} minutes</b>\n\n"
-            "Usage: <code>/setinterval &lt;minutes&gt;</code> (e.g. <code>/setinterval 60</code> for 1 hour)",
+            f"⏱️ Current auto-post interval: <b>{format_interval_label(get_auto_post_interval_minutes())}</b>\n\n"
+            "Usage: <code>/setinterval &lt;minutes&gt;</code> (e.g. <code>/setinterval 180</code> for 3 hours)",
             parse_mode=ParseMode.HTML,
         )
         return
     mins = max(1, int(ctx.args[0].strip()))
     await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_interval_minutes", str(mins))
     await update.message.reply_text(
-        f"✅ Auto-post interval updated to <b>{mins} minute(s)</b>.",
+        f"✅ Auto-post interval updated to <b>{format_interval_label(mins)}</b>.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -4588,7 +4649,7 @@ async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     if action == "toggle_auto":
         new_val = "0" if is_auto_post_enabled() else "1"
         await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_enabled", new_val)
-        await query.answer("▶️ Hourly auto-posting resumed!" if new_val == "1" else "⏸️ Hourly auto-posting paused!")
+        await query.answer("▶️ Auto-posting resumed!" if new_val == "1" else "⏸️ Auto-posting paused!")
         text, kb = await asyncio.to_thread(_build_queue_dashboard)
         try:
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
@@ -5583,7 +5644,7 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"⏳ Pending Links:    <b>{q_counts['pending']}</b>\n"
         f"✅ Posted Links:     <b>{q_counts['posted']}</b>\n"
         f"❌ Expired Links:    <b>{q_counts['expired']}</b>\n"
-        f"⏱️ Auto-Poster:      <b>{auto_state}</b> (Every <b>{interval_min} min</b>)\n"
+        f"⏱️ Auto-Poster:      <b>{auto_state}</b> (Every <b>{format_interval_label(interval_min)}</b>)\n"
         f"🔗 Shorteners:       VPLinks {vp_ok} • AroLinks {ar_ok}</blockquote>"
     )
     await update.message.reply_text(summary_text, parse_mode=ParseMode.HTML)
@@ -6557,7 +6618,7 @@ async def backfill_channels_metadata_worker(bot, live_active_channels: Optional[
 
 
 async def post_init(app: Application) -> None:
-    """Start hourly batch link queue auto-poster, channel link monitor, and set bot commands."""
+    """Start 3-hour batch link queue auto-poster, channel link monitor, and set bot commands."""
     global BOT_ID, BOT_USERNAME
     try:
         me = await app.bot.get_me()
@@ -6587,7 +6648,7 @@ async def post_init(app: Application) -> None:
     except Exception as exc:
         logger.warning("Could not run active channel verification in post_init: %s", exc)
 
-    # 3. Start hourly batch link auto-poster, metadata backfill, and 10-minute link monitor job
+    # 3. Start 3-hour batch link auto-poster, metadata backfill, and 10-minute link monitor job
     queue_poster_task = asyncio.create_task(hourly_link_queue_poster_worker(app.bot))
     app.bot_data["queue_poster_task"] = queue_poster_task
     backfill_task = asyncio.create_task(backfill_channels_metadata_worker(app.bot, live_channels))
@@ -6603,11 +6664,11 @@ async def post_init(app: Application) -> None:
     ]
     admin_cmds = user_cmds + [
         BotCommand("add_links", "Save a batch of channel links in DB queue (numbered)"),
-        BotCommand("queue", "View numbered link queue & hourly auto-poster controls"),
+        BotCommand("queue", "View numbered link queue & 3-hour auto-poster controls"),
         BotCommand("postnow", "Immediately inspect & post the next queued link"),
         BotCommand("checkexpired", "Check queue (auto-delete expired) & posted channels"),
         BotCommand("dellink", "Remove a numbered link from the queue"),
-        BotCommand("setinterval", "Set hourly auto-post interval in minutes (default 60)"),
+        BotCommand("setinterval", "Set auto-post interval in minutes (default 180 = 3h)"),
         BotCommand("post", "Manually create & broadcast a post to Main Channel"),
         BotCommand("reactivate", "Reactivate & repost deleted channels"),
         BotCommand("posts", "List broadcast posts"),
@@ -6640,9 +6701,9 @@ async def post_init(app: Application) -> None:
 
 
 async def post_shutdown(app: Application) -> None:
-    """Cleanup hourly auto-poster, HTTP clients, Telethon session, and background workers on shutdown."""
+    """Cleanup batch link auto-poster, HTTP clients, Telethon session, and background workers on shutdown."""
     for task_key, label in (
-        ("queue_poster_task", "Hourly link queue auto-poster"),
+        ("queue_poster_task", "Batch link queue auto-poster"),
         ("backfill_task", "Metadata backfill worker"),
         ("monitor_task", "Channel link monitor"),
     ):
@@ -6901,7 +6962,7 @@ def main() -> None:
     app.add_handler(CommandHandler("mypurchases",  cmd_mypurchases))
     app.add_handler(CommandHandler(["help", "instructions"], cmd_help))
 
-    # Admin commands (including batch link queue & hourly auto-poster)
+    # Admin commands (including batch link queue & 3-hour auto-poster)
     app.add_handler(CommandHandler(["queue", "links", "listlinks"], cmd_queue))
     app.add_handler(CommandHandler(["postnow", "postnext"], cmd_postnow))
     app.add_handler(CommandHandler(["checkexpired", "checkqueue", "scanexpired"], cmd_checkexpired))
