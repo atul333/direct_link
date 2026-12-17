@@ -1,12 +1,12 @@
 """
-bot.py — Channel Link Provider Bot (Batch Queue + 3-Hour Auto-Poster + VPLinks & AroLinks)
+bot.py — Channel Link Provider Bot (Batch Queue + IST Day/Night Auto-Poster + AroLinks)
 
 Admin commands:
   /add_links      — Save a batch of channel links into DB queue with sequential numbering (#1, #2, #3...)
-  /queue          — View pending/posted numbered links & control 3-hour auto-posting
+  /queue          — View pending/posted numbered links & control IST Day/Night auto-posting
   /postnow        — Immediately inspect & publish the next queued link to Main Channel
   /dellink        — Remove a numbered link from the queue
-  /setinterval    — Configure auto-post interval in minutes (default: 180 = 3 hours)
+  /setinterval    — Configure Day/Night IST auto-post intervals (default: Day 60m = 1h, Night 180m = 3h)
   /post           — Manually create & publish a post to Main Channel
   /posts          — List published broadcast posts
   /setmainchannel — Set default channel for broadcasts
@@ -24,7 +24,7 @@ Admin commands:
 
 User commands:
   /start          — Welcome + register (supports deep-linking q_{queue_id}, c_{channel_id}, buy_{post_id})
-  /menu           — Browse available channels (get final link via VPLinks & AroLinks)
+  /menu           — Browse available channels (get final link via AroLinks — 1 page ad)
   /help           — Instructions & FAQ guide
 """
 
@@ -41,7 +41,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from PIL import Image, ImageOps
@@ -78,11 +78,13 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN                  = os.getenv("BOT_TOKEN", "")
 BOT_ID                     = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
 BOT_USERNAME               = os.getenv("BOT_USERNAME", "DirectChannelLink_A1_bot")
-VPLINK_API_TOKEN           = os.getenv("VPLINK_API_TOKEN", "").strip()
-VPLINK_API_URL             = os.getenv("VPLINK_API_URL", shorteners.DEFAULT_VPLINK_API_URL).strip()
-AROLINK_API_TOKEN          = os.getenv("AROLINK_API_TOKEN", "").strip()
-AROLINK_API_URL            = os.getenv("AROLINK_API_URL", shorteners.DEFAULT_AROLINK_API_URL).strip()
-AUTO_POST_INTERVAL_MINUTES = max(1, int(os.getenv("AUTO_POST_INTERVAL_MINUTES", "180") or "180"))
+IST_TZ                           = timezone(timedelta(hours=5, minutes=30), name="IST")
+AROLINK_API_TOKEN                = os.getenv("AROLINK_API_TOKEN", "").strip()
+AROLINK_API_URL                  = os.getenv("AROLINK_API_URL", shorteners.DEFAULT_AROLINK_API_URL).strip()
+AUTO_POST_DAY_INTERVAL_MINUTES   = max(1, int(os.getenv("AUTO_POST_DAY_INTERVAL_MINUTES", "60") or "60"))
+AUTO_POST_NIGHT_INTERVAL_MINUTES = max(1, int(os.getenv("AUTO_POST_NIGHT_INTERVAL_MINUTES", "180") or "180"))
+AUTO_POST_DAY_START_HOUR         = int(os.getenv("AUTO_POST_DAY_START_HOUR", "7") or "7") % 24
+AUTO_POST_NIGHT_START_HOUR       = int(os.getenv("AUTO_POST_NIGHT_START_HOUR", "23") or "23") % 24
 ADMIN_IDS                  = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 DB_PATH                    = os.getenv("DATABASE_PATH", "bot_data.db")
 BROADCAST_DELAY    = float(os.getenv("BROADCAST_DELAY", "0.05"))
@@ -305,39 +307,35 @@ _SHORTEN_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 def get_shortener() -> shorteners.LinkShortenerClient:
-    """Return the singleton VPLinks + AroLinks URL shortener client."""
+    """Return the singleton AroLinks URL shortener client."""
     global _SHORTENER_CLIENT
     if _SHORTENER_CLIENT is None:
         _SHORTENER_CLIENT = shorteners.LinkShortenerClient(
-            vplink_token=VPLINK_API_TOKEN,
             arolink_token=AROLINK_API_TOKEN,
-            vplink_api_url=VPLINK_API_URL,
             arolink_api_url=AROLINK_API_URL,
         )
     return _SHORTENER_CLIENT
 
 
-async def get_or_create_shortened_links(
+async def get_or_create_arolink(
     destination_url: str,
     *,
-    existing_vplink: str = "",
     existing_arolink: str = "",
     queue_id: Optional[int] = None,
     channel_id: Optional[int] = None,
-) -> tuple[str, str]:
+) -> str:
     """
-    Ensure BOTH VPLinks and AroLinks shortened URLs exist for `destination_url`.
-    Uses cached DB values when present and generates any missing URL on demand,
+    Ensure an AroLinks shortened URL exists for `destination_url`.
+    Uses cached DB values when present and generates it on demand,
     persisting freshly generated links back to `link_queue` and/or `channels`.
     """
-    vp_url = (existing_vplink or "").strip()
     ar_url = (existing_arolink or "").strip()
-    if vp_url.startswith("http") and ar_url.startswith("http"):
-        return vp_url, ar_url
+    if ar_url.startswith("http"):
+        return ar_url
 
     clean_dest = (destination_url or "").strip()
     if not clean_dest:
-        return vp_url, ar_url
+        return ""
 
     lock = _SHORTEN_LOCKS.get(clean_dest)
     if lock is None:
@@ -345,55 +343,36 @@ async def get_or_create_shortened_links(
         _SHORTEN_LOCKS[clean_dest] = lock
 
     async with lock:
-        # Re-read cached values from DB in case a concurrent caller just saved them
-        if queue_id is not None and (not vp_url or not ar_url):
+        # Re-read cached value from DB in case a concurrent caller just saved it
+        if queue_id is not None and not ar_url:
             q_row = await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, queue_id)
             if q_row:
-                vp_url = vp_url or str(row_get(q_row, "vplink_url") or "").strip()
-                ar_url = ar_url or str(row_get(q_row, "arolink_url") or "").strip()
-        if channel_id is not None and (not vp_url or not ar_url):
+                ar_url = str(row_get(q_row, "arolink_url") or "").strip()
+        if channel_id is not None and not ar_url:
             c_row = await asyncio.to_thread(db.get_channel, DB_PATH, channel_id)
             if c_row:
-                vp_url = vp_url or str(row_get(c_row, "vplink_url") or "").strip()
-                ar_url = ar_url or str(row_get(c_row, "arolink_url") or "").strip()
+                ar_url = str(row_get(c_row, "arolink_url") or "").strip()
 
-        if vp_url.startswith("http") and ar_url.startswith("http"):
-            return vp_url, ar_url
+        if ar_url.startswith("http"):
+            return ar_url
 
         client = get_shortener()
-        need_vp = not vp_url.startswith("http")
-        need_ar = not ar_url.startswith("http")
-
-        if need_vp and need_ar:
-            new_vp, new_ar = await client.shorten_both(clean_dest)
-            vp_url = new_vp or vp_url
-            ar_url = new_ar or ar_url
-        elif need_vp and client.vplink_configured:
-            try:
-                vp_url = await client.shorten_vplink(clean_dest)
-            except Exception as exc:
-                logger.warning("VPLinks shorten error for %s: %s", clean_dest, exc)
-        elif need_ar and client.arolink_configured:
+        if client.arolink_configured:
             try:
                 ar_url = await client.shorten_arolink(clean_dest)
             except Exception as exc:
                 logger.warning("AroLinks shorten error for %s: %s", clean_dest, exc)
 
-        # Persist newly generated shortener URLs to DB so subsequent clicks are instant
-        updates: dict = {}
-        if vp_url.startswith("http"):
-            updates["vplink_url"] = vp_url
+        # Persist newly generated shortener URL to DB so subsequent clicks are instant
         if ar_url.startswith("http"):
-            updates["arolink_url"] = ar_url
-
-        if updates:
+            updates = {"arolink_url": ar_url}
             if queue_id is not None:
                 await asyncio.to_thread(db.update_queue_link, DB_PATH, queue_id, **updates)
             if channel_id is not None:
                 await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **updates)
                 invalidate_channel_cache()
 
-        return vp_url, ar_url
+        return ar_url
 
 
 _SPOTLIGHT_EMBLEMS = [
@@ -470,7 +449,8 @@ def build_channel_post_caption(
         f"{emblem} <b><u>{styled_name}</u></b> {emblem}</blockquote>\n"
         f"{extra_block}\n"
         f"<i>💎 100% Free Access  •  Exclusive Private Collection</i>\n"
-        f"<i>✅ Link Verified &amp; Working Now</i>\n\n"
+        f"<i>✅ Link Verified &amp; Working Now</i>\n"
+        f"<i>⚡ Only 1 page ad is there — after 1 page, you will get the required link!</i>\n\n"
         f"👇 <i>Tap the button below to unlock the final channel link:</i>"
     )
 
@@ -479,14 +459,13 @@ def build_bot_shortener_delivery_card(
     channel_name: str,
     videos: str = "",
     photos: str = "",
-    vplink_url: str = "",
     arolink_url: str = "",
     *,
     channel_number: Optional[int] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """
     Build the inside-bot unlock card with the same standalone spotlight Channel Name
-    styling and BOTH shortener buttons (VPLinks + AroLinks).
+    styling, clear 1-page ad notice, and single AroLinks button.
     """
     num_int = int(channel_number) if channel_number is not None else 0
     num_badge = f" #{num_int}" if num_int > 0 else ""
@@ -497,17 +476,15 @@ def build_bot_shortener_delivery_card(
         f"🔓 <b>CHANNEL{num_badge} READY TO UNLOCK</b> 🚀\n\n"
         f"<blockquote><i>✦ CHANNEL NAME ✦</i>\n"
         f"{emblem} <b><u>{styled_name}</u></b> {emblem}</blockquote>\n\n"
-        f"<i>✅ Verified Active Link — choose either server below to get your final link:</i>\n"
-        f"<i>• Both VPLinks &amp; AroLinks open the exact same channel (pick whichever opens faster).</i>\n"
+        f"<i>✅ Verified Active Link</i>\n"
+        f"<i>⚡ Only 1 page ad is there — after 1 page, you will get the required link!</i>\n"
         f"──────────────────────────\n"
         f"🏆 <i>Admin - {ADMIN_CONTACT}</i>"
     )
 
     rows: list[list[InlineKeyboardButton]] = []
-    if vplink_url and vplink_url.startswith("http"):
-        rows.append([InlineKeyboardButton("🔗 Get Final Link — Server 1 (VPLinks) 🚀", url=vplink_url)])
     if arolink_url and arolink_url.startswith("http"):
-        rows.append([InlineKeyboardButton("🔗 Get Final Link — Server 2 (AroLinks) 🚀", url=arolink_url)])
+        rows.append([InlineKeyboardButton("🔗 Get Final Link (1 Page Ad) 🚀", url=arolink_url)])
     rows.append([InlineKeyboardButton("🛍️ Browse All Channels", callback_data="back_menu")])
     return text, InlineKeyboardMarkup(rows)
 
@@ -611,7 +588,7 @@ def build_menu_text(
     return (
         "<blockquote><b>🔞 EXCLUSIVE VIP CHANNELS DIRECTORY 🔥</b></blockquote>\n"
         "<blockquote>✨ Select any channel below to view details &amp; get the final link:\n\n"
-        "🔗 <i>Get instant final link via VPLinks or AroLinks — 100% Free!</i>\n"
+        "⚡ <i>Only 1 page ad is there — after 1 page, you will get the required link!</i>\n"
         f"{page_line}"
         "──────────────────────────\n"
         f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
@@ -1239,21 +1216,58 @@ async def send_protected_channel_link(bot, user_id: int, channel: db.sqlite3.Row
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 3-HOUR BATCH LINK QUEUE AUTO-POSTER (VPLinks + AroLinks)
+# IST DAY/NIGHT BATCH LINK QUEUE AUTO-POSTER (AroLinks Only)
 # ──────────────────────────────────────────────────────────────────────────────
 
 _QUEUE_POST_LOCK = asyncio.Lock()
 
 
-def get_auto_post_interval_minutes() -> int:
-    raw = db.get_setting(DB_PATH, "auto_post_interval_minutes")
+def is_ist_daytime(ist_dt: datetime) -> bool:
+    """Return True during configured India Time (IST) daytime hours (default 07:00–22:59 IST)."""
+    h = ist_dt.hour
+    start = AUTO_POST_DAY_START_HOUR
+    night = AUTO_POST_NIGHT_START_HOUR
+    if start == night:
+        return True
+    if start < night:
+        return start <= h < night
+    return h >= start or h < night
+
+
+def get_auto_post_day_interval_minutes() -> int:
+    raw = db.get_setting(DB_PATH, "auto_post_day_interval_minutes")
     if raw and str(raw).strip().isdigit():
         return max(1, int(str(raw).strip()))
-    return max(1, AUTO_POST_INTERVAL_MINUTES)
+    return max(1, AUTO_POST_DAY_INTERVAL_MINUTES)
+
+
+def get_auto_post_night_interval_minutes() -> int:
+    raw = db.get_setting(DB_PATH, "auto_post_night_interval_minutes")
+    if raw and str(raw).strip().isdigit():
+        return max(1, int(str(raw).strip()))
+    return max(1, AUTO_POST_NIGHT_INTERVAL_MINUTES)
+
+
+def get_auto_post_interval_info(now_ts: Optional[float] = None) -> tuple[int, str, datetime]:
+    """
+    Return `(interval_minutes, period_label, ist_datetime)` for the given UTC epoch timestamp.
+    - Daytime IST (default 07:00–22:59 IST): `AUTO_POST_DAY_INTERVAL_MINUTES` (default 60 min = 1 hour)
+    - Nighttime IST (default 23:00–06:59 IST): `AUTO_POST_NIGHT_INTERVAL_MINUTES` (default 180 min = 3 hours)
+    """
+    ts = time.time() if now_ts is None else now_ts
+    ist_now = datetime.fromtimestamp(ts, tz=IST_TZ)
+    if is_ist_daytime(ist_now):
+        return get_auto_post_day_interval_minutes(), "Day", ist_now
+    return get_auto_post_night_interval_minutes(), "Night", ist_now
+
+
+def get_auto_post_interval_minutes(now_ts: Optional[float] = None) -> int:
+    mins, _, _ = get_auto_post_interval_info(now_ts)
+    return mins
 
 
 def format_interval_label(minutes: int) -> str:
-    """Format an auto-post interval cleanly (e.g. 180 -> '3 hours (180 min)')."""
+    """Format an auto-post interval cleanly (e.g. 60 -> '1 hour (60 min)', 180 -> '3 hours (180 min)')."""
     mins = max(1, int(minutes))
     if mins >= 60 and mins % 60 == 0:
         hrs = mins // 60
@@ -1263,6 +1277,29 @@ def format_interval_label(minutes: int) -> str:
         hrs, rem = divmod(mins, 60)
         return f"{hrs}h {rem}m ({mins} min)"
     return f"{mins} min"
+
+
+def format_short_interval(minutes: int) -> str:
+    """Compact interval label (e.g. 60 -> '1h', 180 -> '3h', 90 -> '1h 30m')."""
+    mins = max(1, int(minutes))
+    if mins >= 60 and mins % 60 == 0:
+        return f"{mins // 60}h"
+    if mins > 60:
+        hrs, rem = divmod(mins, 60)
+        return f"{hrs}h {rem}m"
+    return f"{mins}m"
+
+
+def format_schedule_summary() -> str:
+    """Human-readable IST Day/Night schedule summary."""
+    day_m = get_auto_post_day_interval_minutes()
+    night_m = get_auto_post_night_interval_minutes()
+    return (
+        f"☀️ Day ({AUTO_POST_DAY_START_HOUR:02d}:00–{AUTO_POST_NIGHT_START_HOUR:02d}:00 IST): "
+        f"every <b>{format_interval_label(day_m)}</b> • "
+        f"🌙 Night ({AUTO_POST_NIGHT_START_HOUR:02d}:00–{AUTO_POST_DAY_START_HOUR:02d}:00 IST): "
+        f"every <b>{format_interval_label(night_m)}</b>"
+    )
 
 
 def is_auto_post_enabled() -> bool:
@@ -1291,10 +1328,10 @@ async def publish_queued_link(
     Process and publish one numbered link from `link_queue` to the Main Channel:
       1. Opens/inspects the channel automatically (t.me/s/ + Telethon MTProto for private invites)
          to copy Channel Name, Videos count, and Photos count.
-      2. Generates BOTH VPLinks and AroLinks shortened URLs for the final channel link.
+      2. Generates an AroLinks shortened URL for the final channel link (1-page ad).
       3. Syncs the channel record into `channels` so /menu and the 10-minute monitor stay updated.
-      4. Posts to Main Channel with bold Channel Name, Videos, Photos and 1 'Get Channel Link'
-         button opening the bot (?start=q_<id>) where users get BOTH VPLinks & AroLinks buttons.
+      4. Posts to Main Channel with spotlight Channel Name and 1 'Get Channel Link'
+         button opening the bot (?start=q_<id>) where users get the AroLinks button.
 
     Returns (ok, status_message, info_dict_or_None).
     """
@@ -1362,19 +1399,18 @@ async def publish_queued_link(
         subs_str = str(details.get("subscribers") or row_get(row, "subscribers") or "").strip()
         media_summary = details.get("media_counts") or inspector.format_media_counts_summary(photos_str, videos_str)
 
-        # 2. Generate BOTH VPLinks & AroLinks shortened links for the final channel link
-        vp_url, ar_url = await get_or_create_shortened_links(
+        # 2. Generate AroLinks shortened link for the final channel link
+        ar_url = await get_or_create_arolink(
             clean_link,
-            existing_vplink=str(row_get(row, "vplink_url") or (row_get(existing_ch, "vplink_url") if existing_ch else "") or ""),
             existing_arolink=str(row_get(row, "arolink_url") or (row_get(existing_ch, "arolink_url") if existing_ch else "") or ""),
             queue_id=qid,
         )
-        if not vp_url and not ar_url:
+        if not ar_url:
             sh = get_shortener()
-            if not sh.vplink_configured and not sh.arolink_configured:
-                err_msg = "VPLINK_API_TOKEN and AROLINK_API_TOKEN are missing in .env."
+            if not sh.arolink_configured:
+                err_msg = "AROLINK_API_TOKEN is missing in .env."
             else:
-                err_msg = "Both VPLinks and AroLinks APIs failed to shorten this link."
+                err_msg = "AroLinks API failed to shorten this link."
             logger.error("[QUEUE POSTER] #%d %s (%s)", qid, err_msg, clean_link)
             return False, err_msg, None
 
@@ -1385,8 +1421,6 @@ async def publish_queued_link(
             ch_updates: dict = {"name": ch_name, "link": clean_link, "is_active": 1, "price_inr": 0.0}
             if media_summary:
                 ch_updates["media_counts"] = media_summary
-            if vp_url:
-                ch_updates["vplink_url"] = vp_url
             if ar_url:
                 ch_updates["arolink_url"] = ar_url
             await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **ch_updates)
@@ -1397,18 +1431,13 @@ async def publish_queued_link(
                 ch_name,
                 clean_link,
                 0.0,
-                "🌟 Exclusive VIP Channel • Get Final Link via VPLinks & AroLinks",
+                "🌟 Exclusive VIP Channel • Only 1 page ad to get the final link (AroLinks)",
                 admin_owner,
                 None,
                 media_summary or None,
             )
-            ch_short_updates = {}
-            if vp_url:
-                ch_short_updates["vplink_url"] = vp_url
             if ar_url:
-                ch_short_updates["arolink_url"] = ar_url
-            if ch_short_updates:
-                await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **ch_short_updates)
+                await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, arolink_url=ar_url)
         invalidate_channel_cache()
 
         # 4. Build attractive Main Channel post (bold Channel No #N + Channel Name + 1 button -> bot ?start=q_<qid>)
@@ -1445,7 +1474,6 @@ async def publish_queued_link(
             videos_count=videos_str,
             photos_count=photos_str,
             subscribers=subs_str,
-            vplink_url=vp_url,
             arolink_url=ar_url,
             status="posted",
             target_channel=str(default_main),
@@ -1480,29 +1508,35 @@ async def publish_queued_link(
             "channel_name": ch_name,
             "videos": videos_str,
             "photos": photos_str,
-            "vplink_url": vp_url,
             "arolink_url": ar_url,
             "target": str(default_main),
             "msg_id": sent_msg.message_id,
             "source": details.get("source", ""),
         }
         logger.info(
-            "[QUEUE POSTER] Posted #%d '%s' (Videos=%s, Photos=%s) to %s (Msg #%d) | VPLink=%s | AroLink=%s",
+            "[QUEUE POSTER] Posted #%d '%s' (Videos=%s, Photos=%s) to %s (Msg #%d) | AroLink=%s",
             qid, ch_name, videos_str or "N/A", photos_str or "N/A",
-            default_main, sent_msg.message_id, bool(vp_url), bool(ar_url),
+            default_main, sent_msg.message_id, bool(ar_url),
         )
         return True, f"Posted #{qid} to {default_main} (Msg #{sent_msg.message_id})", info
 
 
 async def hourly_link_queue_poster_worker(bot: Bot) -> None:
     """
-    Background scheduler: posts queued links from `link_queue` one by one every 3 hours
-    (configurable via /setinterval, default 180 minutes).
+    Background scheduler: posts queued links from `link_queue` one by one using
+    India Time (IST) Day/Night intervals (default: Day 60m = 1h, Night 180m = 3h).
     Persists `last_queue_post_ts` in SQLite settings so restarts never double-post.
     """
+    active_min, period_lbl, ist_now = get_auto_post_interval_info()
     logger.info(
-        "Batch Link Queue Auto-Poster started (interval=%s, Telethon=%s).",
-        format_interval_label(get_auto_post_interval_minutes()),
+        "Batch Link Queue Auto-Poster started (IST=%s [%s], active=%s, day=%s [%02d:00–%02d:00], night=%s, Telethon=%s).",
+        ist_now.strftime("%H:%M"),
+        period_lbl,
+        format_interval_label(active_min),
+        format_short_interval(get_auto_post_day_interval_minutes()),
+        AUTO_POST_DAY_START_HOUR,
+        AUTO_POST_NIGHT_START_HOUR,
+        format_short_interval(get_auto_post_night_interval_minutes()),
         "ON" if inspector.is_telethon_configured() else "web-fallback",
     )
     # Short startup settle delay so bot profile & DB are fully initialized
@@ -1513,14 +1547,15 @@ async def hourly_link_queue_poster_worker(bot: Bot) -> None:
             if is_auto_post_enabled():
                 next_item = await asyncio.to_thread(db.get_next_pending_queue_link, DB_PATH)
                 if next_item:
-                    interval_sec = get_auto_post_interval_minutes() * 60
+                    now_ts = time.time()
+                    interval_sec = get_auto_post_interval_minutes(now_ts) * 60
                     last_ts_raw = await asyncio.to_thread(db.get_setting, DB_PATH, "last_queue_post_ts", "0")
                     try:
                         last_ts = float(last_ts_raw or 0)
                     except ValueError:
                         last_ts = 0.0
 
-                    if (time.time() - last_ts) >= interval_sec:
+                    if (now_ts - last_ts) >= interval_sec:
                         # Try up to 5 items in a cycle if expired links are skipped
                         for _ in range(5):
                             ok, msg, _ = await publish_queued_link(bot)
@@ -4081,24 +4116,22 @@ async def _deliver_channel_shortener_links(
     link: str,
     videos: str = "",
     photos: str = "",
-    existing_vplink: str = "",
     existing_arolink: str = "",
     queue_id: Optional[int] = None,
     channel_id: Optional[int] = None,
     edit_query=None,
 ) -> None:
     """
-    Show the user a clean card with bold Channel Name, Videos, Photos and BOTH
-    shortener buttons (VPLinks + AroLinks) to get the final channel link.
+    Show the user a clean card with spotlight Channel Name, 1-page ad notice,
+    and the AroLinks button to get the final channel link.
     """
-    vp_url, ar_url = await get_or_create_shortened_links(
+    ar_url = await get_or_create_arolink(
         link,
-        existing_vplink=existing_vplink,
         existing_arolink=existing_arolink,
         queue_id=queue_id,
         channel_id=channel_id,
     )
-    if not vp_url and not ar_url:
+    if not ar_url:
         err_txt = "⚠️ Temporary link-shortener delay. Please tap the button again in a moment."
         if edit_query is not None:
             try:
@@ -4113,7 +4146,6 @@ async def _deliver_channel_shortener_links(
         channel_name=channel_name,
         videos=videos,
         photos=photos,
-        vplink_url=vp_url,
         arolink_url=ar_url,
         channel_number=queue_id if queue_id is not None else channel_id,
     )
@@ -4152,7 +4184,6 @@ async def handle_start_queue_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE
         link=q_row["link"],
         videos=videos,
         photos=photos,
-        existing_vplink=row_get(q_row, "vplink_url") or "",
         existing_arolink=row_get(q_row, "arolink_url") or "",
         queue_id=queue_id,
         channel_id=int(ch_id) if ch_id else None,
@@ -4180,7 +4211,6 @@ async def handle_start_buy_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, 
         link=channel["link"],
         videos=videos,
         photos=photos,
-        existing_vplink=row_get(channel, "vplink_url") or "",
         existing_arolink=row_get(channel, "arolink_url") or "",
         channel_id=channel_id,
     )
@@ -4201,7 +4231,6 @@ async def handle_start_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYP
         link=channel["link"],
         videos=videos,
         photos=photos,
-        existing_vplink=row_get(channel, "vplink_url") or "",
         existing_arolink=row_get(channel, "arolink_url") or "",
         channel_id=channel_id,
     )
@@ -4244,8 +4273,8 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"🚀 <i>Get instant access to exclusive Telegram channels — 100% Free!</i></blockquote>\n"
         f"<blockquote><b>📖 HOW IT WORKS (3 SIMPLE STEPS):</b>\n"
         f"1️⃣ <b>Browse Channels:</b> Type /menu or tap 'Get Channel Link' on any Main Channel post.\n"
-        f"2️⃣ <b>Pick a Shortener Link:</b> Choose either <b>VPLinks</b> or <b>AroLinks</b>.\n"
-        f"3️⃣ <b>Join Instantly:</b> Complete the quick verification page to open the final channel link!</blockquote>\n"
+        f"2️⃣ <b>Open the Link:</b> Tap the <b>Get Final Link (1 Page Ad)</b> button (AroLinks).\n"
+        f"3️⃣ <b>Join Instantly:</b> Only 1 page ad is there — after 1 page, you will get the required link!</blockquote>\n"
         f"<blockquote><b>📌 QUICK SHORTCUTS:</b>\n"
         f"🛍️ /menu — Browse all active channels\n"
         f"ℹ️ /help — How to unlock links &amp; FAQ guide\n"
@@ -4284,7 +4313,7 @@ async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_mypurchases(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Redirect legacy /mypurchases command to /menu since all channels are unlocked via VPLinks/AroLinks."""
+    """Redirect legacy /mypurchases command to /menu since all channels are unlocked via AroLinks."""
     await cmd_menu(update, ctx)
 
 
@@ -4304,8 +4333,8 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "<blockquote>Welcome to the automated <b>Channel Link Provider</b>! Here is your complete guide:\n\n"
         "🔗 <b>HOW TO GET ANY CHANNEL LINK:</b>\n"
         "1️⃣ <b>Browse:</b> Open /menu or tap <b>'Get Channel Link'</b> on any channel post.\n"
-        "2️⃣ <b>Choose Link Server:</b> Tap either the <b>VPLinks</b> or <b>AroLinks</b> button.\n"
-        "3️⃣ <b>Unlock:</b> Complete the short verification page and join the final channel immediately!</blockquote>\n"
+        "2️⃣ <b>Open AroLinks:</b> Tap the <b>Get Final Link (1 Page Ad)</b> button.\n"
+        "3️⃣ <b>Unlock:</b> Only 1 page ad is there — after 1 page, you will get the required channel link!</blockquote>\n"
         "<blockquote>📌 <b>AVAILABLE USER COMMANDS:</b>\n"
         "• /start — Welcome portal &amp; quick actions\n"
         "• /menu — Browse all active channels\n"
@@ -4318,11 +4347,11 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         admin_section = (
             "\n<blockquote>👑 <b>ADMIN COMMANDS &amp; BATCH QUEUE:</b>\n"
             "• /add_links — Send a batch of channel links in one shot (saved with numbering #1, #2, #3...)\n"
-            "• /queue — View pending/posted numbered links &amp; pause/resume 3-hour auto-poster\n"
+            "• /queue — View pending/posted numbered links &amp; pause/resume IST Day/Night auto-poster\n"
             "• /postnow [num] — Immediately inspect &amp; post the next queued link (or #num)\n"
             "• /checkexpired — Scan pending queue (auto-delete expired) &amp; posted channels (alert with post details)\n"
             "• /dellink &lt;num&gt; — Remove a numbered link from the queue\n"
-            "• /setinterval &lt;min&gt; — Set auto-post interval in minutes (default: 180 = 3 hours)\n"
+            "• /setinterval &lt;day&gt; &lt;night&gt; — Set IST Day/Night intervals (default: 60 180 = Day 1h, Night 3h)\n"
             "• /post — Manually create &amp; publish a channel post\n"
             "• /posts — View recent broadcast posts\n"
             "• /setmainchannel — Set default Main Channel for auto-posts\n"
@@ -4377,14 +4406,15 @@ async def _save_batch_links_and_reply(
     added = res["added"]
     dups = res["duplicates"]
     counts = await asyncio.to_thread(db.get_queue_counts, DB_PATH)
-    interval_min = get_auto_post_interval_minutes()
+    day_min = get_auto_post_day_interval_minutes()
+    night_min = get_auto_post_night_interval_minutes()
 
     lines = ["✅ <b>Batch Links Saved to Queue!</b>\n"]
     lines.append(
         f"📥 <b>Newly Added:</b> <b>{len(added)}</b> • "
         f"🔁 <b>Duplicates Skipped:</b> <b>{len(dups)}</b>\n"
         f"📋 <b>Total Pending in Queue:</b> <b>{counts['pending']}</b> "
-        f"(Posted: {counts['posted']} | Auto-Post: Every <b>{format_interval_label(interval_min)}</b>)\n"
+        f"(Posted: {counts['posted']} | Auto-Post IST: Day <b>{format_short_interval(day_min)}</b> / Night <b>{format_short_interval(night_min)}</b>)\n"
     )
 
     if added:
@@ -4444,7 +4474,9 @@ async def cmd_add_links(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         "Send your <b>batch of Telegram channel links in one shot</b> (one per line or separated by spaces).\n\n"
         "✅ Each link will be saved one by one in the database with sequential numbering (<b>#1, #2, #3…</b>).\n"
         f"⏱️ The bot automatically extracts the <b>Channel Name</b>, "
-        f"generates both <b>VPLinks</b> &amp; <b>AroLinks</b>, and posts <b>1 link every {format_interval_label(get_auto_post_interval_minutes())}</b>!\n\n"
+        f"shortens it with <b>AroLinks</b> (1-page ad), and auto-posts "
+        f"(Day: every <b>{format_short_interval(get_auto_post_day_interval_minutes())}</b> • "
+        f"Night: every <b>{format_short_interval(get_auto_post_night_interval_minutes())}</b> IST)!\n\n"
         f"📊 Currently pending in queue: <b>{counts['pending']}</b>\n"
         "Type /cancel anytime to abort.",
         parse_mode=ParseMode.HTML,
@@ -4466,7 +4498,9 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
     counts = db.get_queue_counts(DB_PATH)
     pending = db.get_queue_links(DB_PATH, status="pending", limit=25)
     enabled = is_auto_post_enabled()
-    interval_min = get_auto_post_interval_minutes()
+    now_ts = time.time()
+    interval_min, period_lbl, ist_now = get_auto_post_interval_info(now_ts)
+    period_icon = "☀️" if period_lbl == "Day" else "🌙"
     last_ts_raw = db.get_setting(DB_PATH, "last_queue_post_ts", "0")
     try:
         last_ts = float(last_ts_raw or 0)
@@ -4480,7 +4514,7 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
     elif last_ts <= 0:
         next_run_str = "Due immediately (next 30s tick)"
     else:
-        rem = max(0, int((last_ts + interval_min * 60) - time.time()))
+        rem = max(0, int((last_ts + interval_min * 60) - now_ts))
         if rem == 0:
             next_run_str = "Due now (within 30s)"
         elif rem >= 3600:
@@ -4492,15 +4526,15 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
             next_run_str = f"in {mins}m {secs}s"
 
     shortener = get_shortener()
-    vp_ok = "✅" if shortener.vplink_configured else "❌"
     ar_ok = "✅" if shortener.arolink_configured else "❌"
 
     lines = [
         "<blockquote><b>📋 Batch Link Queue &amp; Auto-Poster</b></blockquote>",
         "<blockquote>"
         f"⏳ <b>Pending:</b> <b>{counts['pending']}</b> | ✅ <b>Posted:</b> <b>{counts['posted']}</b> | ❌ <b>Expired:</b> <b>{counts['expired']}</b>\n"
-        f"⏱️ <b>Auto-Post:</b> {'🟢 ON' if enabled else '⏸️ PAUSED'} (Every <b>{format_interval_label(interval_min)}</b>) • Next: <b>{next_run_str}</b>\n"
-        f"🔗 <b>Shorteners:</b> VPLinks {vp_ok} • AroLinks {ar_ok}</blockquote>",
+        f"⏱️ <b>Auto-Post:</b> {'🟢 ON' if enabled else '⏸️ PAUSED'} • {period_icon} <b>{period_lbl} ({ist_now.strftime('%H:%M IST')})</b>: every <b>{format_interval_label(interval_min)}</b> • Next: <b>{next_run_str}</b>\n"
+        f"🗓️ {format_schedule_summary()}\n"
+        f"🔗 <b>Shortener:</b> AroLinks {ar_ok} (1-page ad)</blockquote>",
     ]
 
     if pending:
@@ -4557,7 +4591,7 @@ async def cmd_postnow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
     status_msg = await update.message.reply_text(
-        "⏳ Extracting <b>Channel Name</b>, generating <b>VPLinks</b> + <b>AroLinks</b>, "
+        "⏳ Extracting <b>Channel Name</b>, generating <b>AroLinks</b> (1-page ad), "
         "and posting to Main Channel…",
         parse_mode=ParseMode.HTML,
     )
@@ -4566,7 +4600,6 @@ async def cmd_postnow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await status_msg.edit_text(
             f"🎉 <b>Posted Queued Link #{info['queue_id']} Successfully!</b>\n\n"
             f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
-            f"🔗 <b>VPLinks:</b> <code>{html.escape(info['vplink_url'] or 'N/A')}</code>\n"
             f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>\n"
             f"📢 <b>Main Channel:</b> <code>{html.escape(info['target'])}</code> (Msg <code>#{info['msg_id']}</code>)",
             parse_mode=ParseMode.HTML,
@@ -4599,20 +4632,61 @@ async def cmd_dellink(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_setinterval(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin command /setinterval <minutes> — configure auto-poster interval (default 180 min = 3 hours)."""
+    """Admin command /setinterval — configure IST Day/Night auto-poster intervals (default: Day 60m, Night 180m)."""
     if not is_admin(update.effective_user.id):
         return
-    if not ctx.args or not ctx.args[0].strip().isdigit():
+    if not ctx.args:
+        active_min, period_lbl, ist_now = get_auto_post_interval_info()
+        period_icon = "☀️" if period_lbl == "Day" else "🌙"
         await update.message.reply_text(
-            f"⏱️ Current auto-post interval: <b>{format_interval_label(get_auto_post_interval_minutes())}</b>\n\n"
-            "Usage: <code>/setinterval &lt;minutes&gt;</code> (e.g. <code>/setinterval 180</code> for 3 hours)",
+            f"⏱️ <b>Current Auto-Post Schedule (India Time / IST)</b>\n"
+            f"{period_icon} Active Now ({ist_now.strftime('%H:%M IST')} — <b>{period_lbl}</b>): "
+            f"every <b>{format_interval_label(active_min)}</b>\n"
+            f"🗓️ {format_schedule_summary()}\n\n"
+            "<b>Usage:</b>\n"
+            "• <code>/setinterval &lt;day_min&gt; &lt;night_min&gt;</code> — e.g. <code>/setinterval 60 180</code> (Day 1h, Night 3h)\n"
+            "• <code>/setinterval &lt;min&gt;</code> — set a fixed interval for both day &amp; night\n"
+            "• <code>/setinterval default</code> — reset to default (Day 1h / Night 3h IST)",
             parse_mode=ParseMode.HTML,
         )
         return
-    mins = max(1, int(ctx.args[0].strip()))
-    await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_interval_minutes", str(mins))
+
+    first = ctx.args[0].strip().lower()
+    if first in ("default", "reset"):
+        await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_day_interval_minutes", str(AUTO_POST_DAY_INTERVAL_MINUTES))
+        await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_night_interval_minutes", str(AUTO_POST_NIGHT_INTERVAL_MINUTES))
+        await update.message.reply_text(
+            f"✅ Auto-post schedule reset to default!\n🗓️ {format_schedule_summary()}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if len(ctx.args) >= 2 and ctx.args[0].strip().isdigit() and ctx.args[1].strip().isdigit():
+        day_mins = max(1, int(ctx.args[0].strip()))
+        night_mins = max(1, int(ctx.args[1].strip()))
+        await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_day_interval_minutes", str(day_mins))
+        await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_night_interval_minutes", str(night_mins))
+        await update.message.reply_text(
+            f"✅ Auto-post Day/Night IST schedule updated!\n🗓️ {format_schedule_summary()}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if len(ctx.args) == 1 and ctx.args[0].strip().isdigit():
+        mins = max(1, int(ctx.args[0].strip()))
+        await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_day_interval_minutes", str(mins))
+        await asyncio.to_thread(db.set_setting, DB_PATH, "auto_post_night_interval_minutes", str(mins))
+        await update.message.reply_text(
+            f"✅ Auto-post interval updated to <b>{format_interval_label(mins)}</b> (Day &amp; Night).\n"
+            "<i>Use <code>/setinterval 60 180</code> to return to Day 1h / Night 3h IST.</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     await update.message.reply_text(
-        f"✅ Auto-post interval updated to <b>{format_interval_label(mins)}</b>.",
+        "⚠️ Invalid arguments.\n"
+        "Use <code>/setinterval 60 180</code> (Day 1h, Night 3h IST), "
+        "<code>/setinterval &lt;min&gt;</code>, or <code>/setinterval default</code>.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -4664,7 +4738,6 @@ async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
                 text=(
                     f"🎉 <b>Posted Queued Link #{info['queue_id']}!</b>\n"
                     f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
-                    f"🔗 <b>VPLinks:</b> <code>{html.escape(info['vplink_url'] or 'N/A')}</code>\n"
                     f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>"
                 ),
                 parse_mode=ParseMode.HTML,
@@ -4737,7 +4810,6 @@ async def cb_view_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
         link=channel["link"],
         videos=videos,
         photos=photos,
-        existing_vplink=row_get(channel, "vplink_url") or "",
         existing_arolink=row_get(channel, "arolink_url") or "",
         channel_id=channel_id,
         edit_query=query,
@@ -4912,7 +4984,7 @@ async def ac_get_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     name = ctx.user_data.get("ac_name", "this channel")
     ctx.user_data["ac_desc"] = (
         f"🌟 Exclusive VIP Access to <b>{name}</b>!\n"
-        f"🔗 Get final channel link via VPLinks &amp; AroLinks"
+        f"🔗 Get final channel link via AroLinks (only 1 page ad)"
     )
     await update.message.reply_text(
         "🛡️ <b>Optional: Channel Chat ID</b> (or type <code>skip</code> to finish right now):",
@@ -5092,7 +5164,7 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"✅ <b>{safe_ch_name}</b> (<code>#{channel_id}</code>) Activated &amp; Posted to Main Channel!\n\n"
                 f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
                 f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                f"• <b>Link Delivery:</b> VPLinks + AroLinks enabled inside bot",
+                f"• <b>Link Delivery:</b> AroLinks enabled inside bot (only 1 page ad)",
                 parse_mode=ParseMode.HTML,
             )
             ctx.user_data.clear()
@@ -5120,7 +5192,7 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     labels = {
         "name": "new name",
-        "link": "new invite link (will refresh VPLinks & AroLinks automatically)",
+        "link": "new invite link (will refresh AroLinks automatically)",
         "description": "new description",
         "chat_id": "Channel Chat ID (e.g. -1001234567890 or type 'none' to remove)",
     }
@@ -5173,7 +5245,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"🎉 <b>Post Published to Main Channel!</b>\n\n"
                 f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
                 f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                f"• <b>Link Delivery:</b> VPLinks + AroLinks enabled inside bot",
+                f"• <b>Link Delivery:</b> AroLinks enabled inside bot (only 1 page ad)",
                 parse_mode=ParseMode.HTML,
             )
         else:
@@ -5194,7 +5266,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     was_inactive = was_channel and not was_channel["is_active"]
 
     if field == "link":
-        db.update_channel(DB_PATH, channel_id, link=value, is_active=1, vplink_url="", arolink_url="")
+        db.update_channel(DB_PATH, channel_id, link=value, is_active=1, arolink_url="")
         invalidate_channel_cache()
         updated_ch = db.get_channel(DB_PATH, channel_id) or was_channel
         safe_ch_name = html.escape((updated_ch["name"] if updated_ch else f"Channel #{channel_id}") or f"Channel #{channel_id}")
@@ -5206,7 +5278,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                     f"✅ <b>Link updated, channel reactivated, and post re-published to Main Channel!</b>\n\n"
                     f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
                     f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                    f"• <b>Shorteners:</b> VPLinks &amp; AroLinks refreshed",
+                    f"• <b>Shortener:</b> AroLinks refreshed",
                     parse_mode=ParseMode.HTML,
                 )
                 return ConversationHandler.END
@@ -5288,7 +5360,7 @@ async def cmd_reactivate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(
         "🔄 <b>Reactivate &amp; Repost Channels to Main Channel</b>\n\n"
         "• Tap any channel below to <b>reactivate it and re-send its post</b> to the Main Channel.\n"
-        "• Users tap <b>Get Channel Link</b> to receive both <b>VPLinks</b> and <b>AroLinks</b> buttons inside the bot.\n\n"
+        "• Users tap <b>Get Channel Link</b> to receive the <b>AroLinks</b> button inside the bot (only 1 page ad).\n\n"
         f"📊 <b>Channels missing a Main Channel post:</b> <code>{len(needs_repost)}</code>",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
@@ -5384,7 +5456,7 @@ async def cb_reactivate_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             f"• <b>Channel ID:</b> <code>#{channel_id}</code>\n"
             f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
             f"• <b>/menu Status:</b> 🟢 Active\n"
-            f"• <b>Shorteners:</b> VPLinks + AroLinks enabled inside bot"
+            f"• <b>Shortener:</b> AroLinks enabled inside bot (only 1 page ad)"
         )
         result_markup = None
     elif info == "NEED_MEDIA":
@@ -5627,10 +5699,10 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return
     stats = await asyncio.to_thread(db.get_stats, DB_PATH)
     q_counts = await asyncio.to_thread(db.get_queue_counts, DB_PATH)
-    interval_min = get_auto_post_interval_minutes()
+    active_min, period_lbl, ist_now = get_auto_post_interval_info()
+    period_icon = "☀️" if period_lbl == "Day" else "🌙"
     auto_state = "🟢 ON" if is_auto_post_enabled() else "⏸️ PAUSED"
     shortener = get_shortener()
-    vp_ok = "✅" if shortener.vplink_configured else "❌"
     ar_ok = "✅" if shortener.arolink_configured else "❌"
 
     summary_text = (
@@ -5644,8 +5716,9 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"⏳ Pending Links:    <b>{q_counts['pending']}</b>\n"
         f"✅ Posted Links:     <b>{q_counts['posted']}</b>\n"
         f"❌ Expired Links:    <b>{q_counts['expired']}</b>\n"
-        f"⏱️ Auto-Poster:      <b>{auto_state}</b> (Every <b>{format_interval_label(interval_min)}</b>)\n"
-        f"🔗 Shorteners:       VPLinks {vp_ok} • AroLinks {ar_ok}</blockquote>"
+        f"⏱️ Auto-Poster:      <b>{auto_state}</b> ({period_icon} {period_lbl} {ist_now.strftime('%H:%M IST')}: every <b>{format_interval_label(active_min)}</b>)\n"
+        f"🗓️ Schedule (IST):   Day <b>{format_short_interval(get_auto_post_day_interval_minutes())}</b> • Night <b>{format_short_interval(get_auto_post_night_interval_minutes())}</b>\n"
+        f"🔗 Shortener:        AroLinks {ar_ok} (1-page ad)</blockquote>"
     )
     await update.message.reply_text(summary_text, parse_mode=ParseMode.HTML)
 
@@ -5751,10 +5824,10 @@ async def cmd_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text(
         "📢 <b>Create Channel Broadcast Post</b>\n\n"
         "This wizard publishes an announcement to your <b>Main Channel</b> with a <b>'Get Channel Link'</b> button.\n"
-        "When users tap it, the bot shows BOTH <b>VPLinks</b> and <b>AroLinks</b> buttons to unlock the final link!\n\n"
+        "When users tap it, the bot shows the <b>AroLinks</b> button (only 1 page ad) to unlock the final link!\n\n"
         "📸🎬 <b>Step 1/3:</b> Send a <b>Photo or Video</b> for the post.\n"
         "(Or type <code>skip</code> if you want a text-only announcement.)\n\n"
-        "💡 <i>Tip: Use /add_links to batch-queue links for automatic 1-hour posting!</i>\n"
+        "💡 <i>Tip: Use /add_links to batch-queue links for auto-posting (Day: 1h • Night: 3h IST)!</i>\n"
         "Type /cancel anytime to abort.",
         parse_mode=ParseMode.HTML,
     )
@@ -6078,14 +6151,14 @@ async def prompt_post_target(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def post_get_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Pricing step retired — all posts use VPLinks & AroLinks."""
+    """Pricing step retired — all posts use AroLinks."""
     ctx.user_data["post_price"] = 0.0
     ctx.user_data["post_cross_price"] = None
     return await prompt_post_target(update, ctx)
 
 
 async def post_get_cross_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Cross-price step retired — all posts use VPLinks & AroLinks."""
+    """Cross-price step retired — all posts use AroLinks."""
     ctx.user_data["post_cross_price"] = None
     return await prompt_post_target(update, ctx)
 
@@ -6336,7 +6409,7 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
             f"📢 <b>Target Channel:</b> {html.escape(str(target))}\n"
             f"🔢 <b>Message ID:</b> <code>{msg.message_id}</code>\n"
             f"🔗 <b>Button Link:</b> <code>{html.escape(button_link_info)}</code>\n\n"
-            f"✅ Users tap the button to receive both VPLinks &amp; AroLinks inside the bot!",
+            f"✅ Users tap the button to receive the AroLinks link inside the bot (only 1 page ad)!",
             parse_mode=ParseMode.HTML,
         )
     except Exception as exc:
@@ -6618,7 +6691,7 @@ async def backfill_channels_metadata_worker(bot, live_active_channels: Optional[
 
 
 async def post_init(app: Application) -> None:
-    """Start 3-hour batch link queue auto-poster, channel link monitor, and set bot commands."""
+    """Start IST Day/Night batch link queue auto-poster, channel link monitor, and set bot commands."""
     global BOT_ID, BOT_USERNAME
     try:
         me = await app.bot.get_me()
@@ -6631,8 +6704,7 @@ async def post_init(app: Application) -> None:
     # 1. Verify shortener & inspector config on startup
     shortener = get_shortener()
     logger.info(
-        "Shorteners ready — VPLinks: %s | AroLinks: %s | Telethon Inspector: %s",
-        "ON" if shortener.vplink_configured else "MISSING",
+        "Shortener ready — AroLinks: %s | Telethon Inspector: %s",
         "ON" if shortener.arolink_configured else "MISSING",
         "ON" if inspector.is_telethon_configured() else "web-fallback",
     )
@@ -6648,7 +6720,7 @@ async def post_init(app: Application) -> None:
     except Exception as exc:
         logger.warning("Could not run active channel verification in post_init: %s", exc)
 
-    # 3. Start 3-hour batch link auto-poster, metadata backfill, and 10-minute link monitor job
+    # 3. Start IST Day/Night batch link auto-poster, metadata backfill, and 10-minute link monitor job
     queue_poster_task = asyncio.create_task(hourly_link_queue_poster_worker(app.bot))
     app.bot_data["queue_poster_task"] = queue_poster_task
     backfill_task = asyncio.create_task(backfill_channels_metadata_worker(app.bot, live_channels))
@@ -6664,11 +6736,11 @@ async def post_init(app: Application) -> None:
     ]
     admin_cmds = user_cmds + [
         BotCommand("add_links", "Save a batch of channel links in DB queue (numbered)"),
-        BotCommand("queue", "View numbered link queue & 3-hour auto-poster controls"),
+        BotCommand("queue", "View numbered link queue & Day/Night auto-poster controls"),
         BotCommand("postnow", "Immediately inspect & post the next queued link"),
         BotCommand("checkexpired", "Check queue (auto-delete expired) & posted channels"),
         BotCommand("dellink", "Remove a numbered link from the queue"),
-        BotCommand("setinterval", "Set auto-post interval in minutes (default 180 = 3h)"),
+        BotCommand("setinterval", "Set Day/Night IST auto-post intervals (60 180)"),
         BotCommand("post", "Manually create & broadcast a post to Main Channel"),
         BotCommand("reactivate", "Reactivate & repost deleted channels"),
         BotCommand("posts", "List broadcast posts"),
@@ -6962,7 +7034,7 @@ def main() -> None:
     app.add_handler(CommandHandler("mypurchases",  cmd_mypurchases))
     app.add_handler(CommandHandler(["help", "instructions"], cmd_help))
 
-    # Admin commands (including batch link queue & 3-hour auto-poster)
+    # Admin commands (including batch link queue & IST Day/Night auto-poster)
     app.add_handler(CommandHandler(["queue", "links", "listlinks"], cmd_queue))
     app.add_handler(CommandHandler(["postnow", "postnext"], cmd_postnow))
     app.add_handler(CommandHandler(["checkexpired", "checkqueue", "scanexpired"], cmd_checkexpired))
