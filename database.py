@@ -129,8 +129,8 @@ def init_db(db_path: str) -> None:
         )
     """)
 
-    # Migrate existing channels table if chat_id, media_counts, or shortener columns are missing
-    for ch_col in ("chat_id TEXT", "media_counts TEXT", "vplink_url TEXT", "arolink_url TEXT"):
+    # Migrate existing channels table if chat_id, media_counts, shortener, or canonical channel_no columns are missing
+    for ch_col in ("chat_id TEXT", "media_counts TEXT", "vplink_url TEXT", "arolink_url TEXT", "channel_no INTEGER"):
         try:
             cur.execute(f"ALTER TABLE channels ADD COLUMN {ch_col}")
         except sqlite3.OperationalError:
@@ -241,6 +241,12 @@ def init_db(db_path: str) -> None:
         )
     """)
 
+    for q_col in ("channel_no INTEGER",):
+        try:
+            cur.execute(f"ALTER TABLE link_queue ADD COLUMN {q_col}")
+        except sqlite3.OperationalError:
+            pass
+
     # Ensure all existing usernames in the database have exactly one @ prefix
     try:
         cur.row_factory = sqlite3.Row
@@ -259,9 +265,12 @@ def init_db(db_path: str) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_access_user_channel ON user_channel_access(user_id, channel_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_posts_channel ON posts(channel_id)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_channels_active ON channels(is_active)")
+    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_channel_no ON channels(channel_no) WHERE channel_no IS NOT NULL")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_link_queue_status ON link_queue(status, id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_link_queue_channel_no ON link_queue(channel_no)")
 
     conn.commit()
+    reconcile_channel_numbers(db_path)
     logger.info("Database initialised at %s", db_path)
 
 
@@ -365,16 +374,262 @@ def get_user(db_path: str, user_id: int) -> Optional[sqlite3.Row]:
 
 # ── Channel helpers ────────────────────────────────────────────────────────────
 
+def _get_used_channel_numbers(conn) -> set[int]:
+    rows = conn.execute("SELECT channel_no FROM channels WHERE channel_no IS NOT NULL").fetchall()
+    used: set[int] = set()
+    for r in rows:
+        try:
+            used.add(int(r["channel_no"]))
+        except (TypeError, ValueError):
+            pass
+    return used
+
+
+def _allocate_next_channel_no_unlocked(conn) -> int:
+    """Allocate the next monotonic unique `channel_no` (caller holds _WRITE_LOCK)."""
+    used = _get_used_channel_numbers(conn)
+    row = conn.execute("SELECT value FROM settings WHERE key = 'next_channel_no'").fetchone()
+    try:
+        cand = max(1, int(str(row["value"]).strip())) if (row and row["value"] is not None) else 1
+    except (TypeError, ValueError):
+        cand = 1
+    while cand in used:
+        cand += 1
+    conn.execute(
+        """
+        INSERT INTO settings (key, value) VALUES ('next_channel_no', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (str(cand + 1),),
+    )
+    return cand
+
+
+def preview_next_channel_no(db_path: str) -> int:
+    """Return the next `channel_no` that will be assigned to a newly added/posted channel."""
+    conn = get_connection(db_path)
+    used = _get_used_channel_numbers(conn)
+    row = conn.execute("SELECT value FROM settings WHERE key = 'next_channel_no'").fetchone()
+    try:
+        cand = max(1, int(str(row["value"]).strip())) if (row and row["value"] is not None) else 1
+    except (TypeError, ValueError):
+        cand = 1
+    while cand in used:
+        cand += 1
+    return cand
+
+
+def allocate_next_channel_no(db_path: str) -> int:
+    conn = get_connection(db_path)
+    with _WRITE_LOCK:
+        val = _allocate_next_channel_no_unlocked(conn)
+        conn.commit()
+    return val
+
+
+def ensure_channel_number(db_path: str, channel_id: int) -> int:
+    """Ensure channel `channel_id` has a canonical non-null `channel_no` and return it."""
+    conn = get_connection(db_path)
+    with _WRITE_LOCK:
+        row = conn.execute("SELECT id, channel_no FROM channels WHERE id = ?", (int(channel_id),)).fetchone()
+        if not row:
+            return int(channel_id)
+        if row["channel_no"] is not None:
+            return int(row["channel_no"])
+        ch_no = _allocate_next_channel_no_unlocked(conn)
+        conn.execute("UPDATE channels SET channel_no = ? WHERE id = ?", (ch_no, int(channel_id)))
+        conn.execute(
+            "UPDATE link_queue SET channel_no = ? WHERE channel_id = ? AND channel_no IS NULL",
+            (ch_no, int(channel_id)),
+        )
+        conn.commit()
+        return ch_no
+
+
+def reconcile_channel_numbers(db_path: str) -> None:
+    """
+    Synchronize canonical `channel_no` across `channels` and posted `link_queue` rows so
+    Main Channel Posts and inside-bot views (/menu, unlock card, /editchannel, /channels,
+    /posts, /checkexpired) ALWAYS show the exact same `#` tag.
+    """
+    conn = get_connection(db_path)
+    with _WRITE_LOCK:
+        channels = conn.execute(
+            "SELECT id, link, is_active, channel_no FROM channels ORDER BY id ASC"
+        ).fetchall()
+        if not channels:
+            existing_next = conn.execute("SELECT value FROM settings WHERE key = 'next_channel_no'").fetchone()
+            if not existing_next:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('next_channel_no', '1')"
+                )
+                conn.commit()
+            return
+
+        ch_by_id = {int(c["id"]): dict(c) for c in channels}
+        ch_by_norm: dict[str, int] = {}
+        used_nos: set[int] = set()
+        for c in channels:
+            cid = int(c["id"])
+            if c["channel_no"] is not None:
+                used_nos.add(int(c["channel_no"]))
+            norm = _normalize_queue_key(str(c["link"] or ""))
+            if norm:
+                prev_cid = ch_by_norm.get(norm)
+                if prev_cid is None or (c["is_active"] and not ch_by_id[prev_cid]["is_active"]):
+                    ch_by_norm[norm] = cid
+
+        posted_q = conn.execute(
+            "SELECT id, link, norm_link, channel_id, channel_no FROM link_queue WHERE status = 'posted' ORDER BY id ASC"
+        ).fetchall()
+        posted_cids: set[int] = set()
+
+        # 1. Align posted link_queue items with their channel so live posts match the bot # tag
+        for qr in posted_q:
+            qid = int(qr["id"])
+            cid = int(qr["channel_id"]) if qr["channel_id"] else None
+            if cid not in ch_by_id:
+                norm = str(qr["norm_link"] or _normalize_queue_key(str(qr["link"] or "")))
+                cid = ch_by_norm.get(norm)
+                if cid:
+                    conn.execute("UPDATE link_queue SET channel_id = ? WHERE id = ?", (cid, qid))
+            if not cid or cid not in ch_by_id:
+                continue
+            posted_cids.add(cid)
+            ch = ch_by_id[cid]
+            if ch["channel_no"] is None:
+                desired = int(qr["channel_no"]) if qr["channel_no"] is not None else qid
+                # If an old inactive non-posted channel happens to hold `desired`, yield it
+                if desired in used_nos:
+                    holder = next(
+                        (
+                            h for h in ch_by_id.values()
+                            if h["channel_no"] == desired and not h["is_active"] and h["id"] not in posted_cids
+                        ),
+                        None,
+                    )
+                    if holder:
+                        conn.execute("UPDATE channels SET channel_no = NULL WHERE id = ?", (holder["id"],))
+                        holder["channel_no"] = None
+                        used_nos.discard(desired)
+                if desired in used_nos:
+                    desired = (max(used_nos) + 1) if used_nos else 1
+                conn.execute("UPDATE channels SET channel_no = ? WHERE id = ?", (desired, cid))
+                ch["channel_no"] = desired
+                used_nos.add(desired)
+
+            if qr["channel_no"] != ch["channel_no"]:
+                conn.execute("UPDATE link_queue SET channel_no = ? WHERE id = ?", (ch["channel_no"], qid))
+
+        # 2. Number any remaining ACTIVE channels (unnumbered legacy inactive rows keep NULL until reactivated)
+        for cid in sorted(ch_by_id):
+            ch = ch_by_id[cid]
+            if not ch["is_active"] or ch["channel_no"] is not None:
+                continue
+            desired = cid if cid not in used_nos else ((max(used_nos) + 1) if used_nos else 1)
+            conn.execute("UPDATE channels SET channel_no = ? WHERE id = ?", (desired, cid))
+            ch["channel_no"] = desired
+            used_nos.add(desired)
+
+        # 3. Sync channel_no onto any other linked queue entries
+        conn.execute(
+            """
+            UPDATE link_queue
+            SET channel_no = (
+                SELECT c.channel_no FROM channels c WHERE c.id = link_queue.channel_id
+            )
+            WHERE channel_id IS NOT NULL
+              AND EXISTS (
+                  SELECT 1 FROM channels c
+                  WHERE c.id = link_queue.channel_id
+                    AND c.channel_no IS NOT NULL
+                    AND (link_queue.channel_no IS NULL OR link_queue.channel_no != c.channel_no)
+              )
+            """
+        )
+
+        # 4. Advance monotonic `next_channel_no` past contiguous/posted tags
+        next_row = conn.execute("SELECT value FROM settings WHERE key = 'next_channel_no'").fetchone()
+        try:
+            cur_next = int(str(next_row["value"]).strip()) if (next_row and next_row["value"] is not None) else 1
+        except (TypeError, ValueError):
+            cur_next = 1
+
+        max_posted_no = 0
+        for cid in posted_cids:
+            val = ch_by_id[cid].get("channel_no")
+            if val:
+                max_posted_no = max(max_posted_no, int(val))
+        contig = 1
+        while contig in used_nos:
+            contig += 1
+        target_next = max(cur_next, contig, max_posted_no + 1, 1)
+        while target_next in used_nos:
+            target_next += 1
+        conn.execute(
+            """
+            INSERT INTO settings (key, value) VALUES ('next_channel_no', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (str(target_next),),
+        )
+        conn.commit()
+
+
+def reset_channel_tracking_from_scratch(db_path: str) -> dict:
+    """
+    Reset channels, link_queue, posts, and access records so channel & post numbering
+    restarts cleanly from #1 (while keeping users, ban list, and bot configuration).
+    """
+    conn = get_connection(db_path)
+    with _WRITE_LOCK:
+        old_counts = {
+            "channels": conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0],
+            "link_queue": conn.execute("SELECT COUNT(*) FROM link_queue").fetchone()[0],
+            "posts": conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0],
+        }
+        try:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("DELETE FROM posts")
+            conn.execute("DELETE FROM user_channel_access")
+            conn.execute("DELETE FROM link_queue")
+            conn.execute("DELETE FROM channels")
+            try:
+                conn.execute(
+                    "DELETE FROM sqlite_sequence WHERE name IN ('channels', 'link_queue', 'posts')"
+                )
+            except sqlite3.OperationalError:
+                pass
+            conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES ('next_channel_no', '1')
+                ON CONFLICT(key) DO UPDATE SET value = '1'
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES ('last_queue_post_ts', '0')
+                ON CONFLICT(key) DO UPDATE SET value = '0'
+                """
+            )
+            conn.commit()
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+    return old_counts
+
+
 def add_channel(db_path: str, name: str, link: str,
                 price_inr: float, description: str, admin_id: int,
                 chat_id: Optional[str] = None,
-                media_counts: Optional[str] = None) -> int:
+                media_counts: Optional[str] = None,
+                channel_no: Optional[int] = None) -> int:
     conn = get_connection(db_path)
     with _WRITE_LOCK:
+        assigned_no = int(channel_no) if channel_no is not None else _allocate_next_channel_no_unlocked(conn)
         cur = conn.execute("""
-            INSERT INTO channels (name, link, price_inr, description, created_by, chat_id, media_counts)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (name, link, price_inr, description, admin_id, chat_id, media_counts))
+            INSERT INTO channels (name, link, price_inr, description, created_by, chat_id, media_counts, channel_no)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (name, link, price_inr, description, admin_id, chat_id, media_counts, assigned_no))
         channel_id = cur.lastrowid
         conn.commit()
     return channel_id
@@ -383,7 +638,7 @@ def add_channel(db_path: str, name: str, link: str,
 def update_channel(db_path: str, channel_id: int, **kwargs) -> bool:
     allowed = {
         "name", "link", "price_inr", "description", "is_active",
-        "chat_id", "media_counts", "vplink_url", "arolink_url",
+        "chat_id", "media_counts", "vplink_url", "arolink_url", "channel_no",
     }
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     if not updates:
@@ -397,6 +652,15 @@ def update_channel(db_path: str, channel_id: int, **kwargs) -> bool:
         )
         conn.commit()
     return True
+
+
+def get_channel_by_number(db_path: str, channel_no: int) -> Optional[sqlite3.Row]:
+    """Find a channel by its canonical display `channel_no`, preferring active rows."""
+    conn = get_connection(db_path)
+    return conn.execute(
+        "SELECT * FROM channels WHERE channel_no = ? ORDER BY is_active DESC, id DESC LIMIT 1",
+        (int(channel_no),),
+    ).fetchone()
 
 
 def get_channel_by_chat_id(db_path: str, chat_id: str | int) -> Optional[sqlite3.Row]:
@@ -428,22 +692,31 @@ def get_channel(db_path: str, channel_id: int) -> Optional[sqlite3.Row]:
 
 
 def get_channel_by_link(db_path: str, link: str) -> Optional[sqlite3.Row]:
-    """Find an existing channel by its invite/public link (active or inactive)."""
+    """Find an existing channel by its invite/public link (exact or canonical normalized key)."""
     if not link or not link.strip():
         return None
     clean = link.strip()
+    norm = _normalize_queue_key(clean)
     conn = get_connection(db_path)
     row = conn.execute(
-        "SELECT * FROM channels WHERE link = ? ORDER BY is_active DESC, id ASC LIMIT 1",
+        "SELECT * FROM channels WHERE link = ? ORDER BY is_active DESC, id DESC LIMIT 1",
         (clean,),
     ).fetchone()
-    return row
+    if row:
+        return row
+    candidates = conn.execute(
+        "SELECT * FROM channels ORDER BY is_active DESC, id DESC"
+    ).fetchall()
+    for ch in candidates:
+        if _normalize_queue_key(str(ch["link"] or "")) == norm:
+            return ch
+    return None
 
 
 def get_active_channels(db_path: str) -> list:
     conn = get_connection(db_path)
     rows = conn.execute(
-        "SELECT * FROM channels WHERE is_active = 1 ORDER BY id"
+        "SELECT * FROM channels WHERE is_active = 1 ORDER BY COALESCE(channel_no, id) ASC, id ASC"
     ).fetchall()
     return rows
 
@@ -1010,7 +1283,8 @@ def recover_deleted_posts_from_sqlite_bytes(db_path: str) -> int:
 def get_post(db_path: str, post_id: int) -> Optional[sqlite3.Row]:
     conn = get_connection(db_path)
     row = conn.execute("""
-        SELECT p.*, c.name as channel_name, c.link as channel_link, c.chat_id as channel_chat_id
+        SELECT p.*, c.name as channel_name, c.link as channel_link,
+               c.chat_id as channel_chat_id, c.channel_no as channel_no
         FROM posts p
         JOIN channels c ON c.id = p.channel_id
         WHERE p.id = ?
@@ -1021,7 +1295,7 @@ def get_post(db_path: str, post_id: int) -> Optional[sqlite3.Row]:
 def get_recent_posts(db_path: str, limit: int = 10) -> list:
     conn = get_connection(db_path)
     rows = conn.execute("""
-        SELECT p.*, c.name as channel_name
+        SELECT p.*, c.name as channel_name, c.channel_no as channel_no
         FROM posts p
         JOIN channels c ON c.id = p.channel_id
         ORDER BY p.id DESC LIMIT ?
@@ -1324,7 +1598,7 @@ def update_queue_link(db_path: str, queue_id: int, **kwargs) -> bool:
     allowed = {
         "link", "channel_name", "videos_count", "photos_count", "subscribers",
         "vplink_url", "arolink_url", "status", "target_channel",
-        "channel_msg_id", "channel_id", "error_note", "posted_at",
+        "channel_msg_id", "channel_id", "channel_no", "error_note", "posted_at",
     }
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     if not updates:

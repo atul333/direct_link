@@ -7,6 +7,7 @@ Admin commands:
   /postnow        — Immediately inspect & publish the next queued link to Main Channel
   /dellink        — Remove a numbered link from the queue
   /setinterval    — Configure Day/Night IST auto-post intervals (default: Day 60m = 1h, Night 180m = 3h)
+  /freshstart     — Reset channels, queue & post numbering cleanly from #1 (keeps users & settings)
   /post           — Manually create & publish a post to Main Channel
   /posts          — List published broadcast posts
   /setmainchannel — Set default channel for broadcasts
@@ -103,20 +104,49 @@ _active_channels_cache: list = []
 _active_channels_cache_time: float = 0.0
 _CHANNEL_CACHE_TTL: float = 60.0
 
+def get_channel_no(c) -> int:
+    """Return the single canonical channel `#` tag shared across Posts, Unlock Card, /menu & Admin."""
+    val = row_get(c, "channel_no")
+    if val is not None:
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            pass
+    try:
+        return int(c["id"])
+    except Exception:
+        return 0
+
+
+def get_channel_admin_tag(c) -> str:
+    """Display `#<channel_no>` cleanly (or `Old #<id>` for unnumbered inactive legacy channels)."""
+    val = row_get(c, "channel_no")
+    if val is not None:
+        try:
+            return f"#{int(val)}"
+        except (TypeError, ValueError):
+            pass
+    try:
+        return f"Old #{int(c['id'])}"
+    except Exception:
+        return "#?"
+
+
 def get_active_channels_cached() -> list:
-    """Return active deduplicated channels from memory; refresh every 60 s."""
+    """Return active deduplicated channels from memory sorted by canonical `#` tag; refresh every 60 s."""
     global _active_channels_cache, _active_channels_cache_time
     if not _active_channels_cache or (time.time() - _active_channels_cache_time > _CHANNEL_CACHE_TTL):
         rows = db.get_active_channels(DB_PATH)
         seen_links: set[str] = set()
         deduped: list = []
-        for r in sorted(rows, key=lambda x: x["id"], reverse=True):
+        for r in sorted(rows, key=lambda x: (get_channel_no(x), int(x["id"])), reverse=True):
             lnk = (r["link"] or "").strip().rstrip("/").lower()
-            if not lnk or lnk in seen_links:
+            key = _canonical_telegram_link_key(lnk) if "_canonical_telegram_link_key" in globals() else lnk
+            if not key or key in seen_links:
                 continue
-            seen_links.add(lnk)
+            seen_links.add(key)
             deduped.append(r)
-        deduped.sort(key=lambda x: x["id"])
+        deduped.sort(key=lambda x: (get_channel_no(x), int(x["id"])))
         _active_channels_cache = deduped
         _active_channels_cache_time = time.time()
     return _active_channels_cache
@@ -595,29 +625,28 @@ def build_menu_text(
     )
 
 
-def format_channel_menu_label(c, index: int = 1, target_em: float = 50.0) -> str:
+def format_channel_menu_label(c, index: Optional[int] = None, target_em: float = 50.0) -> str:
     """
-    Format /menu button label with:
-    - 1, 2, 3... sequential nomenclature
-    - Exactly 1 distinct adult emoji per row
-    - Channel Name + Videos count (left-aligned via Braille blank right padding)
+    Format /menu button label using the channel's canonical `#tag` so the number and
+    accent emoji match Main Channel Posts & Unlock Cards 100%, with left-aligned Braille padding.
     """
+    ch_no = int(index) if index is not None else get_channel_no(c)
     raw_name = unicodedata.normalize("NFKC", (row_get(c, "name") or "").strip())
     clean_name = _STRIP_TITLE_EMOJIS_RE.sub("", raw_name)
     clean_name = re.sub(r"\s+", " ", clean_name).strip(" •-—:|")
     if not clean_name or re.match(r"^(?:VIP\s*)?Channel\s*#?\d+$", clean_name, re.IGNORECASE):
         clean_name = "VIP Exclusive"
-    if len(clean_name) > 36:
-        clean_name = clean_name[:35].rstrip() + "…"
+    if len(clean_name) > 35:
+        clean_name = clean_name[:34].rstrip() + "…"
 
-    lead_emoji = _ADULT_MENU_EMOJIS[(max(1, index) - 1) % len(_ADULT_MENU_EMOJIS)]
+    lead_emoji = _ADULT_MENU_EMOJIS[(max(1, ch_no) - 1) % len(_ADULT_MENU_EMOJIS)]
     videos_badge = _format_media_badge(row_get(c, "media_counts") or "")
     safe_name = f"\u2066{clean_name}\u2069\u200e"
 
     if videos_badge:
-        core_label = f"\u200e{index}. {lead_emoji} {safe_name} • {videos_badge}"
+        core_label = f"\u200e#{ch_no} {lead_emoji} {safe_name} • {videos_badge}"
     else:
-        core_label = f"\u200e{index}. {lead_emoji} {safe_name}"
+        core_label = f"\u200e#{ch_no} {lead_emoji} {safe_name}"
 
     if target_em > 0:
         cur_em = _visual_em_width(core_label)
@@ -630,21 +659,16 @@ def format_channel_menu_label(c, index: int = 1, target_em: float = 50.0) -> str
 def channel_list_keyboard(
     channels: list,
     prefix: str = "view",
-    sort_by: str = "videos_desc",
+    sort_by: str = "num_asc",
     page: int = 0,
     page_size: int = MENU_PAGE_SIZE,
 ) -> InlineKeyboardMarkup:
     sorted_channels = list(channels)
     if sort_by == "newest":
-        sorted_channels.sort(key=lambda c: -c["id"])
+        sorted_channels.sort(key=lambda c: (-get_channel_no(c), -int(c["id"])))
     else:
-        # Default: Videos High -> Low, newest first as tie-breaker
-        sorted_channels.sort(
-            key=lambda c: (
-                -_extract_videos_count_num(row_get(c, "media_counts") or ""),
-                -c["id"],
-            )
-        )
+        # Default: Canonical Channel #1, #2, #3... matching Main Channel Posts 1:1
+        sorted_channels.sort(key=lambda c: (get_channel_no(c), int(c["id"])))
 
     total = len(sorted_channels)
     total_pages = max(1, (total + page_size - 1) // page_size)
@@ -655,16 +679,16 @@ def channel_list_keyboard(
     def _build_markup(target_em: float, items: list) -> InlineKeyboardMarkup:
         buttons = []
         if prefix == "view" and total > 1:
-            vid_txt = "✅ 🎬 Most Videos" if sort_by != "newest" else "🎬 Most Videos"
-            new_txt = "✅ 🆕 Latest Added" if sort_by == "newest" else "🆕 Latest Added"
+            asc_txt = "✅ 🔢 Order: #1 → Latest" if sort_by != "newest" else "🔢 Order: #1 → Latest"
+            new_txt = "✅ 🆕 Latest First" if sort_by == "newest" else "🆕 Latest First"
             buttons.append([
-                InlineKeyboardButton(vid_txt, callback_data="menu_sort:videos_desc"),
+                InlineKeyboardButton(asc_txt, callback_data="menu_sort:num_asc"),
                 InlineKeyboardButton(new_txt, callback_data="menu_sort:newest"),
             ])
 
-        for idx, c in enumerate(items, start + 1):
+        for c in items:
             buttons.append([InlineKeyboardButton(
-                format_channel_menu_label(c, index=idx, target_em=target_em),
+                format_channel_menu_label(c, target_em=target_em),
                 callback_data=f"{prefix}:{c['id']}"
             )])
 
@@ -702,15 +726,24 @@ def admin_channel_keyboard(
     page: int = 0,
     page_size: int = ADMIN_PAGE_SIZE,
 ) -> InlineKeyboardMarkup:
-    total = len(channels)
+    ordered = sorted(
+        channels,
+        key=lambda c: (
+            0 if row_get(c, "is_active", 1) else 1,
+            0 if row_get(c, "channel_no") is not None else 1,
+            get_channel_no(c),
+            int(c["id"]),
+        ),
+    )
+    total = len(ordered)
     total_pages = max(1, (total + page_size - 1) // page_size)
     page = max(0, min(page, total_pages - 1))
     start = page * page_size
-    page_channels = channels[start : start + page_size]
+    page_channels = ordered[start : start + page_size]
 
     buttons = [
         [InlineKeyboardButton(
-            f"[#{c['id']}] {(c['name'] or '')[:30]} ({'✅' if c['is_active'] else '❌'})",
+            f"[{get_channel_admin_tag(c)}] {(c['name'] or '')[:30]} ({'✅' if c['is_active'] else '❌'})",
             callback_data=f"{prefix}:{c['id']}"
         )]
         for c in page_channels
@@ -759,16 +792,17 @@ def build_post_channel_keyboard(
     page: int = 0,
     page_size: int = ADMIN_PAGE_SIZE,
 ) -> InlineKeyboardMarkup:
-    total = len(channels)
+    ordered = sorted(channels, key=lambda c: (get_channel_no(c), int(c["id"])))
+    total = len(ordered)
     total_pages = max(1, (total + page_size - 1) // page_size)
     page = max(0, min(page, total_pages - 1))
     start = page * page_size
-    page_channels = channels[start : start + page_size]
+    page_channels = ordered[start : start + page_size]
 
     buttons = [[InlineKeyboardButton("➕ Paste New Invite Link", callback_data="post_ch:new")]]
     for c in page_channels:
         buttons.append([InlineKeyboardButton(
-            f"📌 [#{c['id']}] {(c['name'] or '')[:30]}",
+            f"📌 [{get_channel_admin_tag(c)}] {(c['name'] or '')[:30]}",
             callback_data=f"post_ch:{c['id']}"
         )])
     if total_pages > 1:
@@ -1414,11 +1448,15 @@ async def publish_queued_link(
             logger.error("[QUEUE POSTER] #%d %s (%s)", qid, err_msg, clean_link)
             return False, err_msg, None
 
-        # 3. Upsert into `channels` table so /menu & 10-min monitor stay in sync
+        # 3. Ensure a canonical `channels` row exists & obtain the ONE shared `channel_no` (#1, #2, ...)
+        #    Note: Newly created rows start with `is_active=0` until the Telegram send succeeds so a
+        #    failed send never leaks an unposted channel into /menu or wastes a channel # tag on retry.
         admin_owner = int(row_get(row, "added_by") or (ADMIN_IDS[0] if ADMIN_IDS else 0))
+        was_existing_active = bool(existing_ch and row_get(existing_ch, "is_active", 0))
         if existing_ch:
             channel_id = int(existing_ch["id"])
-            ch_updates: dict = {"name": ch_name, "link": clean_link, "is_active": 1, "price_inr": 0.0}
+            ch_no = await asyncio.to_thread(db.ensure_channel_number, DB_PATH, channel_id)
+            ch_updates: dict = {"name": ch_name, "link": clean_link, "price_inr": 0.0}
             if media_summary:
                 ch_updates["media_counts"] = media_summary
             if ar_url:
@@ -1436,15 +1474,21 @@ async def publish_queued_link(
                 None,
                 media_summary or None,
             )
+            ch_no = await asyncio.to_thread(db.ensure_channel_number, DB_PATH, channel_id)
+            ch_updates = {"is_active": 0}
             if ar_url:
-                await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, arolink_url=ar_url)
-        invalidate_channel_cache()
+                ch_updates["arolink_url"] = ar_url
+            await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **ch_updates)
 
-        # 4. Build attractive Main Channel post (bold Channel No #N + Channel Name + 1 button -> bot ?start=q_<qid>)
-        post_text = build_channel_post_caption(ch_name, videos_str, photos_str, channel_number=qid)
-        deep_link = f"https://t.me/{BOT_USERNAME}?start=q_{qid}"
+        if re.match(r"^(?:VIP\s*)?Channel\s*#?\d+$", ch_name, re.IGNORECASE):
+            ch_name = f"VIP Channel #{ch_no}"
+            await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, name=ch_name)
+
+        # 4. Build attractive Main Channel post using the canonical `#ch_no` & deep link `?start=c_<channel_id>`
+        post_text = build_channel_post_caption(ch_name, videos_str, photos_str, channel_number=ch_no)
+        deep_link = f"https://t.me/{BOT_USERNAME}?start=c_{channel_id}"
         post_markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"🔓 Get Channel #{qid} Link Now 🚀", url=deep_link)]
+            [InlineKeyboardButton(f"🔓 Get Channel #{ch_no} Link Now 🚀", url=deep_link)]
         ])
 
         try:
@@ -1461,8 +1505,12 @@ async def publish_queued_link(
                 disable_web_page_preview=True,
             )
         except Exception as send_exc:
-            logger.error("[QUEUE POSTER] Failed posting #%d to %s: %s", qid, default_main, send_exc)
+            logger.error("[QUEUE POSTER] Failed posting Channel #%d (Q#%d) to %s: %s", ch_no, qid, default_main, send_exc)
             return False, f"Failed to post to {default_main}: {send_exc}", None
+
+        if not was_existing_active:
+            await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, is_active=1)
+        invalidate_channel_cache()
 
         now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         await asyncio.to_thread(
@@ -1479,6 +1527,7 @@ async def publish_queued_link(
             target_channel=str(default_main),
             channel_msg_id=sent_msg.message_id,
             channel_id=channel_id,
+            channel_no=ch_no,
             error_note="",
             posted_at=now_iso,
         )
@@ -1505,6 +1554,7 @@ async def publish_queued_link(
         info = {
             "queue_id": qid,
             "channel_id": channel_id,
+            "channel_no": ch_no,
             "channel_name": ch_name,
             "videos": videos_str,
             "photos": photos_str,
@@ -1514,11 +1564,11 @@ async def publish_queued_link(
             "source": details.get("source", ""),
         }
         logger.info(
-            "[QUEUE POSTER] Posted #%d '%s' (Videos=%s, Photos=%s) to %s (Msg #%d) | AroLink=%s",
-            qid, ch_name, videos_str or "N/A", photos_str or "N/A",
+            "[QUEUE POSTER] Posted Channel #%d (Q#%d, id=%d) '%s' to %s (Msg #%d) | AroLink=%s",
+            ch_no, qid, channel_id, ch_name,
             default_main, sent_msg.message_id, bool(ar_url),
         )
-        return True, f"Posted #{qid} to {default_main} (Msg #{sent_msg.message_id})", info
+        return True, f"Posted Channel #{ch_no} to {default_main} (Msg #{sent_msg.message_id})", info
 
 
 async def hourly_link_queue_poster_worker(bot: Bot) -> None:
@@ -2567,8 +2617,9 @@ async def republish_channel_post(
     if not channel:
         return False, "Channel not found in database.", None
 
-    # 1. Reactivate channel in DB so existing buyers and new buyers can access it
+    # 1. Reactivate channel in DB & ensure canonical `#` tag matches everywhere
     await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, is_active=1)
+    ch_no = await asyncio.to_thread(db.ensure_channel_number, DB_PATH, channel_id)
     invalidate_channel_cache()
     _MONITOR_NOTIFIED_DEAD.pop(channel_id, None)
 
@@ -2622,19 +2673,19 @@ async def republish_channel_post(
             cross_price,
         )
 
-    # 4. Build caption (bold Channel Name, Videos, Photos) & 1 button -> bot ?start=c_<channel_id>
+    # 4. Build caption & button using canonical `#ch_no` -> bot ?start=c_<channel_id>
     bot_username = BOT_USERNAME
     photos_val, videos_val = inspector.parse_counts_from_media_text(row_get(channel, "media_counts") or "")
     final_caption = build_channel_post_caption(
         ch_name,
         videos_val,
         photos_val,
-        channel_number=channel_id,
+        channel_number=ch_no,
         custom_text=custom_text,
     )
     channel_keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(
-            f"🔓 Get Channel #{channel_id} Link Now 🚀",
+            f"🔓 Get Channel #{ch_no} Link Now 🚀",
             url=f"https://t.me/{bot_username}?start=c_{channel_id}",
         )]
     ])
@@ -2835,7 +2886,8 @@ async def _notify_admins_of_dead_channels(
             idx = start_num + offset
             cid = item.get("channel_id")
             qid = item.get("queue_id")
-            display_tag = f"#{qid}" if qid else f"#{cid}"
+            ch_no = item.get("channel_no") or qid or cid
+            display_tag = f"#{ch_no}" if ch_no else "#?"
             raw_name = (item.get("name") or f"Channel {display_tag}").strip()
             ch_name = html.escape(raw_name)
             short_name = raw_name[:18]
@@ -2847,12 +2899,7 @@ async def _notify_admins_of_dead_channels(
             target_ch = str(item.get("target_channel") or "").strip()
             posted_at = str(item.get("posted_at") or "").strip()
 
-            id_bits = []
-            if qid:
-                id_bits.append(f"Channel No: <code>#{qid}</code>")
-            if cid:
-                id_bits.append(f"DB ID: <code>#{cid}</code>")
-            id_meta = " • ".join(id_bits)
+            id_meta = f"Channel Tag: <code>{display_tag}</code>"
 
             first_post_url = ""
             if post_msg_ids:
@@ -2882,7 +2929,7 @@ async def _notify_admins_of_dead_channels(
             if first_post_url:
                 row_btns.append(InlineKeyboardButton(f"📢 View Post #{post_msg_ids[0]}", url=first_post_url))
             if cid:
-                row_btns.append(InlineKeyboardButton(f"🔄 Re-check", callback_data=f"recheck_ch:{cid}"))
+                row_btns.append(InlineKeyboardButton("🔄 Re-check", callback_data=f"recheck_ch:{cid}"))
             buttons.append(row_btns)
 
             if cid:
@@ -2895,7 +2942,7 @@ async def _notify_admins_of_dead_channels(
             elif qid:
                 buttons.append([
                     InlineKeyboardButton(
-                        f"\u200e🗑️ Delete Main Channel Post #{qid} ({safe_short_name})",
+                        f"\u200e🗑️ Delete Main Channel Post {display_tag} ({safe_short_name})",
                         callback_data=f"deactivate_del_q:{qid}",
                     )
                 ])
@@ -2955,7 +3002,12 @@ async def cb_deactivate_and_delete_queue_post(update: Update, ctx: ContextTypes.
     target = (row_get(q_row, "target_channel") or "").strip() or (
         await asyncio.to_thread(db.get_setting, DB_PATH, "main_channel_id") or MAIN_CHANNEL_ID
     )
-    ch_name = html.escape((row_get(q_row, "channel_name") or f"Channel #{qid}").strip())
+    ch_no = row_get(q_row, "channel_no") or row_get(q_row, "channel_id") or qid
+    if row_get(q_row, "channel_id"):
+        ch_linked = await asyncio.to_thread(db.get_channel, DB_PATH, int(q_row["channel_id"]))
+        if ch_linked:
+            ch_no = get_channel_no(ch_linked)
+    ch_name = html.escape((row_get(q_row, "channel_name") or f"Channel #{ch_no}").strip())
     post_note = "ℹ️ No message ID recorded"
 
     if msg_id and target:
@@ -2979,8 +3031,8 @@ async def cb_deactivate_and_delete_queue_post(update: Update, ctx: ContextTypes.
         chat_id=query.message.chat_id,
         reply_to_message_id=query.message.message_id,
         text=(
-            f"✅ <b>Expired Posted Channel #{qid} Cleaned Up!</b>\n\n"
-            f"• <b>Channel:</b> <b>{ch_name}</b> (<code>#{qid}</code>)\n"
+            f"✅ <b>Expired Posted Channel #{ch_no} Cleaned Up!</b>\n\n"
+            f"• <b>Channel:</b> <b>{ch_name}</b> (<code>#{ch_no}</code>)\n"
             f"• {post_note}"
         ),
         parse_mode=ParseMode.HTML,
@@ -3025,7 +3077,8 @@ async def cb_deactivate_and_delete_channel(update: Update, ctx: ContextTypes.DEF
     is_multi_alert = len(action_targets) > 1
 
     ch_dict = dict(ch)
-    ch_safe_name = html.escape((ch_dict.get("name") or f"Channel #{cid}").strip())
+    ch_no = get_channel_no(ch_dict)
+    ch_safe_name = html.escape((ch_dict.get("name") or f"Channel #{ch_no}").strip())
     cleanup_info = await cleanup_dead_channel(
         ctx.bot, ch_dict, "Admin deactivated & deleted post from monitor alert"
     )
@@ -3046,16 +3099,16 @@ async def cb_deactivate_and_delete_channel(update: Update, ctx: ContextTypes.DEF
 
     result_text = (
         f"✅ <b>Channel Deactivated &amp; Post Removed!</b>\n\n"
-        f"• <b>Channel:</b> <b>{ch_safe_name}</b> (ID: <code>#{cid}</code>)\n"
+        f"• <b>Channel:</b> <b>{ch_safe_name}</b> (Tag: <code>#{ch_no}</code>)\n"
         f"• <b>/menu Status:</b> 🔴 Deactivated (removed from /menu)\n"
         f"• {post_line}\n\n"
-        f"💡 <i>Original post media, pricing &amp; previous buyers are preserved in DB. "
+        f"💡 <i>Original post media &amp; details are preserved in DB. "
         f"You can re-check or reactivate &amp; repost anytime below:</i>"
     )
     result_markup = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton(f"🔄 Re-check #{cid}", callback_data=f"recheck_ch:{cid}"),
-            InlineKeyboardButton(f"🟢 Reactivate & Repost #{cid}", callback_data=f"reactivate_ch:{cid}"),
+            InlineKeyboardButton(f"🔄 Re-check #{ch_no}", callback_data=f"recheck_ch:{cid}"),
+            InlineKeyboardButton(f"🟢 Reactivate & Repost #{ch_no}", callback_data=f"reactivate_ch:{cid}"),
         ]
     ])
 
@@ -3066,7 +3119,7 @@ async def cb_deactivate_and_delete_channel(update: Update, ctx: ContextTypes.DEF
             for btn in row:
                 if btn.callback_data == f"deactivate_del_ch:{cid}":
                     new_row.append(InlineKeyboardButton(
-                        f"✅ Deactivated & Deleted #{cid}",
+                        f"✅ Deactivated & Deleted #{ch_no}",
                         callback_data="menu_noop",
                     ))
                 else:
@@ -3110,13 +3163,14 @@ async def cb_recheck_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     link = (row_get(ch, "link", "") or "").strip()
-    ch_name = (row_get(ch, "name", "") or f"Channel #{cid}").strip()
+    ch_no = get_channel_no(ch)
+    ch_name = (row_get(ch, "name", "") or f"Channel #{ch_no}").strip()
     is_alive, detail = await check_channel_link_alive(
         link, bot=ctx.bot, chat_id=row_get(ch, "chat_id")
     )
     if is_alive:
         _MONITOR_NOTIFIED_DEAD.pop(cid, None)
-        await query.answer(f"✅ Channel #{cid} is WORKING!\n{detail[:140]}", show_alert=True)
+        await query.answer(f"✅ Channel #{ch_no} is WORKING!\n{detail[:140]}", show_alert=True)
         if not ch["is_active"] and query.message:
             try:
                 await ctx.bot.send_message(
@@ -3124,7 +3178,7 @@ async def cb_recheck_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
                     reply_to_message_id=query.message.message_id,
                     text=(
                         f"✅ <b>Re-check Passed — Link is Working!</b>\n\n"
-                        f"• <b>Channel:</b> <b>{html.escape(ch_name)}</b> (ID: <code>#{cid}</code>)\n"
+                        f"• <b>Channel:</b> <b>{html.escape(ch_name)}</b> (Tag: <code>#{ch_no}</code>)\n"
                         f"• <b>Link:</b> <code>{html.escape(link)}</code>\n"
                         f"• <b>Live Status:</b> <i>{html.escape(detail)}</i>\n\n"
                         f"Tap below to reactivate this channel and resend its post to the Main Channel:"
@@ -3133,11 +3187,11 @@ async def cb_recheck_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
                     disable_web_page_preview=True,
                     reply_markup=InlineKeyboardMarkup([
                         [InlineKeyboardButton(
-                            f"🟢 Reactivate & Repost #{cid} Now",
+                            f"🟢 Reactivate & Repost #{ch_no} Now",
                             callback_data=f"reactivate_ch:{cid}",
                         )],
                         [InlineKeyboardButton(
-                            f"🔄 Re-check Again #{cid}",
+                            f"🔄 Re-check Again #{ch_no}",
                             callback_data=f"recheck_ch:{cid}",
                         )],
                     ]),
@@ -3145,7 +3199,7 @@ async def cb_recheck_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
             except Exception as exc:
                 logger.debug("Could not send recheck-passed reply for channel #%d: %s", cid, exc)
     else:
-        await query.answer(f"❌ Channel #{cid} is STILL DEAD:\n{detail[:140]}", show_alert=True)
+        await query.answer(f"❌ Channel #{ch_no} is STILL DEAD:\n{detail[:140]}", show_alert=True)
 
 
 async def _is_tme_healthy() -> bool:
@@ -3301,11 +3355,13 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
             if key in by_key:
                 continue
             cid = int(ch["id"])
+            ch_no = get_channel_no(ch)
             q_match = q_by_cid.get(cid) or q_by_key.get(key)
             entry = {
                 "channel_id": cid,
                 "queue_id": int(q_match["id"]) if q_match else None,
-                "name": (row_get(ch, "name") or (q_match.get("channel_name") if q_match else "") or f"Channel #{cid}").strip(),
+                "channel_no": ch_no,
+                "name": (row_get(ch, "name") or (q_match.get("channel_name") if q_match else "") or f"Channel #{ch_no}").strip(),
                 "link": link,
                 "chat_id": row_get(ch, "chat_id"),
                 "target_channel": (q_match.get("target_channel") if q_match else "") or default_main,
@@ -3325,10 +3381,12 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
             if key in by_key:
                 continue
             qid = int(qd["id"])
+            q_ch_no = qd.get("channel_no") or qd.get("channel_id") or qid
             entry = {
                 "channel_id": int(qd["channel_id"]) if qd.get("channel_id") else None,
                 "queue_id": qid,
-                "name": (qd.get("channel_name") or f"Channel #{qid}").strip(),
+                "channel_no": int(q_ch_no),
+                "name": (qd.get("channel_name") or f"Channel #{q_ch_no}").strip(),
                 "link": q_link,
                 "chat_id": None,
                 "target_channel": (qd.get("target_channel") or "").strip() or default_main,
@@ -3338,7 +3396,7 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
             by_key[key] = entry
             ordered_targets.append(entry)
 
-        ordered_targets.sort(key=lambda r: (r["queue_id"] or 999999, r["channel_id"] or 999999))
+        ordered_targets.sort(key=lambda r: (r["channel_no"] or 999999, r["channel_id"] or 999999))
 
         remind_after = int(os.getenv("CHANNEL_ALERT_REMIND_SECONDS", "3600"))
         step_delay = float(os.getenv("CHANNEL_MONITOR_STEP_DELAY_SECONDS", "2.0"))
@@ -3448,6 +3506,7 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
                 alert_entry = {
                     "channel_id": cid,
                     "queue_id": qid,
+                    "channel_no": item.get("channel_no") or cid or qid,
                     "name": item["name"],
                     "link": link,
                     "reason": reason,
@@ -3737,12 +3796,12 @@ async def _run_checklinks_validation(
     if already_present_links:
         lines.append(f"\n📌 <b>Channel Already Present in Bot ({len(already_present_links)}):</b>")
         for i, (a_link, ch_info, is_alive, detail) in enumerate(already_present_links, 1):
-            ch_name = html.escape(str(ch_info.get("name") or f"Channel #{ch_info.get('id')}"))
-            ch_id = ch_info.get("id")
+            ch_no = get_channel_no(ch_info)
+            ch_name = html.escape(str(ch_info.get("name") or f"Channel #{ch_no}"))
             live_tag = "✅ Working" if is_alive else f"❌ {html.escape(detail)}"
             lines.append(
                 f"{i}. <code>{html.escape(a_link)}</code> — "
-                f"<b>Channel already present</b> (<b>{ch_name}</b> • ID #{ch_id} • {live_tag})"
+                f"<b>Channel already present</b> (<b>{ch_name}</b> • Channel #{ch_no} • {live_tag})"
             )
 
     if dead_links:
@@ -3863,9 +3922,9 @@ async def _run_newlinks_comparison(
     if already_added_links:
         lines.append(f"\n✅ <b>Already Active in Bot ({len(already_added_links)}):</b>")
         for i, (a_link, ch_info) in enumerate(already_added_links, 1):
-            ch_name = html.escape(str(ch_info.get("name") or f"Channel #{ch_info.get('id')}"))
-            ch_id = ch_info.get("id")
-            lines.append(f"{i}. <code>{html.escape(a_link)}</code> — <b>{ch_name}</b> (ID #{ch_id})")
+            ch_no = get_channel_no(ch_info)
+            ch_name = html.escape(str(ch_info.get("name") or f"Channel #{ch_no}"))
+            lines.append(f"{i}. <code>{html.escape(a_link)}</code> — <b>{ch_name}</b> (Channel #{ch_no})")
 
     full_text = "\n".join(lines)
     msg = update.effective_message
@@ -3941,7 +4000,7 @@ async def cmd_setchatid(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if len(args) < 2:
         channels = get_active_channels_cached()
         ch_list = "\n".join(
-            f"• <code>/setchatid {c['id']} &lt;chat_id&gt;</code> — <b>{c['name']}</b> (Chat ID: {row_get(c, 'chat_id') or '❌ Not Set'})"
+            f"• <code>/setchatid {get_channel_no(c)} &lt;chat_id&gt;</code> — <b>{html.escape(c['name'] or '')}</b> (Chat ID: {row_get(c, 'chat_id') or '❌ Not Set'})"
             for c in channels
         )
         await update.message.reply_text(
@@ -3956,20 +4015,23 @@ async def cmd_setchatid(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     try:
-        channel_id = int(args[0])
+        raw_num = int(args[0].lstrip("#"))
         target_chat_id = args[1].strip()
     except ValueError:
-        await update.message.reply_text("⚠️ Invalid channel ID. Use numbers only.")
+        await update.message.reply_text("⚠️ Invalid channel tag. Use numbers only.")
         return
 
-    ch = db.get_channel(DB_PATH, channel_id)
+    ch = db.get_channel_by_number(DB_PATH, raw_num) or db.get_channel(DB_PATH, raw_num)
     if not ch:
         await update.message.reply_text("❌ Channel not found.")
         return
+    channel_id = int(ch["id"])
+    ch_no = get_channel_no(ch)
 
     db.update_channel(DB_PATH, channel_id, chat_id=target_chat_id)
+    invalidate_channel_cache()
     await update.message.reply_text(
-        f"✅ <b>Anti-Leak Protection Enabled for {ch['name']}!</b>\n\n"
+        f"✅ <b>Anti-Leak Protection Enabled for #{ch_no} {html.escape(ch['name'] or '')}!</b>\n\n"
         f"• <b>Chat ID:</b> <code>{target_chat_id}</code>\n"
         f"• <b>Join Requests:</b> Active ✅ (previews blocked)\n"
         f"• <b>Anti-Copy Firewall:</b> Active ✅ (unauthorized users rejected)\n\n"
@@ -4001,12 +4063,13 @@ async def handle_admin_forward(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
         # so the inline keyboard never exceeds Telegram's 10 KB reply_markup limit.
         ordered_channels = sorted(
             channels,
-            key=lambda c: (bool(row_get(c, "chat_id")), -int(c["id"])),
+            key=lambda c: (bool(row_get(c, "chat_id")), -get_channel_no(c)),
         )
         for c in ordered_channels[:25]:
+            ch_no = get_channel_no(c)
             buttons.append([
                 InlineKeyboardButton(
-                    f"🛡️ Link Chat ID to {(c['name'] or '')[:26]} (ID #{c['id']})",
+                    f"🛡️ Link Chat ID to [#{ch_no}] {(c['name'] or '')[:26]}",
                     callback_data=f"link_cid:{c['id']}:{chat_id}",
                 )
             ])
@@ -4119,6 +4182,7 @@ async def _deliver_channel_shortener_links(
     existing_arolink: str = "",
     queue_id: Optional[int] = None,
     channel_id: Optional[int] = None,
+    channel_number: Optional[int] = None,
     edit_query=None,
 ) -> None:
     """
@@ -4142,12 +4206,20 @@ async def _deliver_channel_shortener_links(
         await reply_or_send_text(update, ctx, err_txt)
         return
 
+    resolved_no = channel_number
+    if resolved_no is None and channel_id is not None:
+        ch_row = await db_get_channel(int(channel_id))
+        if ch_row:
+            resolved_no = get_channel_no(ch_row)
+    if resolved_no is None:
+        resolved_no = channel_id if channel_id is not None else queue_id
+
     text, markup = build_bot_shortener_delivery_card(
         channel_name=channel_name,
         videos=videos,
         photos=photos,
         arolink_url=ar_url,
-        channel_number=queue_id if queue_id is not None else channel_id,
+        channel_number=resolved_no,
     )
     if edit_query is not None:
         try:
@@ -4164,7 +4236,7 @@ async def _deliver_channel_shortener_links(
 
 
 async def handle_start_queue_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, queue_id: int) -> None:
-    """Handle user tapping 'Get Channel Link' on an auto-posted Main Channel drop (?start=q_<id>)."""
+    """Handle user tapping 'Get Channel Link' on a Main Channel post (?start=q_<id>)."""
     q_row = await db_get_queue_link(queue_id)
     if not q_row:
         await reply_or_send_text(
@@ -4172,10 +4244,22 @@ async def handle_start_queue_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE
         )
         return
 
-    ch_name = row_get(q_row, "channel_name") or f"VIP Channel #{queue_id}"
+    ch_id_raw = row_get(q_row, "channel_id")
+    ch_id: Optional[int] = int(ch_id_raw) if ch_id_raw else None
+    ch_row = await db_get_channel(ch_id) if ch_id else None
+    if not ch_row and q_row["link"]:
+        ch_row = await asyncio.to_thread(db.get_channel_by_link, DB_PATH, q_row["link"])
+        if ch_row:
+            ch_id = int(ch_row["id"])
+
+    ch_no = (
+        get_channel_no(ch_row)
+        if ch_row
+        else (int(row_get(q_row, "channel_no")) if row_get(q_row, "channel_no") is not None else queue_id)
+    )
+    ch_name = row_get(q_row, "channel_name") or (row_get(ch_row, "name") if ch_row else "") or f"VIP Channel #{ch_no}"
     videos = row_get(q_row, "videos_count") or ""
     photos = row_get(q_row, "photos_count") or ""
-    ch_id = row_get(q_row, "channel_id")
 
     await _deliver_channel_shortener_links(
         update,
@@ -4184,9 +4268,10 @@ async def handle_start_queue_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE
         link=q_row["link"],
         videos=videos,
         photos=photos,
-        existing_arolink=row_get(q_row, "arolink_url") or "",
+        existing_arolink=row_get(q_row, "arolink_url") or (row_get(ch_row, "arolink_url") if ch_row else "") or "",
         queue_id=queue_id,
-        channel_id=int(ch_id) if ch_id else None,
+        channel_id=ch_id,
+        channel_number=ch_no,
     )
 
 
@@ -4213,6 +4298,7 @@ async def handle_start_buy_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, 
         photos=photos,
         existing_arolink=row_get(channel, "arolink_url") or "",
         channel_id=channel_id,
+        channel_number=get_channel_no(channel),
     )
 
 
@@ -4233,6 +4319,7 @@ async def handle_start_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYP
         photos=photos,
         existing_arolink=row_get(channel, "arolink_url") or "",
         channel_id=channel_id,
+        channel_number=get_channel_no(channel),
     )
 
 
@@ -4300,7 +4387,7 @@ async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await reply_or_send_text(update, ctx, "😔 No channels available right now. Check back soon!")
         return
 
-    sort_by = "videos_desc"
+    sort_by = "num_asc"
     if ctx.user_data is not None:
         ctx.user_data["menu_sort"] = sort_by
         ctx.user_data["menu_page"] = 0
@@ -4350,8 +4437,9 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             "• /queue — View pending/posted numbered links &amp; pause/resume IST Day/Night auto-poster\n"
             "• /postnow [num] — Immediately inspect &amp; post the next queued link (or #num)\n"
             "• /checkexpired — Scan pending queue (auto-delete expired) &amp; posted channels (alert with post details)\n"
-            "• /dellink &lt;num&gt; — Remove a numbered link from the queue\n"
+            "• /dellink &lt;num&gt; — Remove a queue slot from the pending queue\n"
             "• /setinterval &lt;day&gt; &lt;night&gt; — Set IST Day/Night intervals (default: 60 180 = Day 1h, Night 3h)\n"
+            "• /freshstart — Reset channels, queue &amp; post # tags cleanly to #1 (keeps users &amp; settings)\n"
             "• /post — Manually create &amp; publish a channel post\n"
             "• /posts — View recent broadcast posts\n"
             "• /setmainchannel — Set default Main Channel for auto-posts\n"
@@ -4418,18 +4506,21 @@ async def _save_batch_links_and_reply(
     )
 
     if added:
-        lines.append("<b>Saved Links (Numbered):</b>")
+        lines.append("<b>Saved Queue Slots (Pending):</b>")
         for qid, lnk in added[:25]:
-            lines.append(f"<b>#{qid}.</b> <code>{html.escape(lnk)}</code>")
+            lines.append(f"<b>Q#{qid}.</b> <code>{html.escape(lnk)}</code>")
         if len(added) > 25:
-            lines.append(f"<i>…and {len(added) - 25} more (numbered #{added[25][0]}–#{added[-1][0]})</i>")
+            lines.append(f"<i>…and {len(added) - 25} more (Q#{added[25][0]}–Q#{added[-1][0]})</i>")
 
     if dups:
         lines.append(f"\n🔁 <b>Already in Queue ({len(dups)}):</b>")
         for eid, lnk, st in dups[:10]:
-            lines.append(f"• <b>#{eid}</b> ({st}): <code>{html.escape(lnk)}</code>")
+            lines.append(f"• <b>Q#{eid}</b> ({st}): <code>{html.escape(lnk)}</code>")
         if len(dups) > 10:
             lines.append(f"<i>…and {len(dups) - 10} more duplicates</i>")
+
+    next_tag = await asyncio.to_thread(db.preview_next_channel_no, DB_PATH)
+    lines.append(f"\n🏷️ <b>Next Published Channel Tag:</b> <b>#{next_tag}</b> (matches Bot &amp; Post 1:1)")
 
     kb = InlineKeyboardMarkup([
         [
@@ -4528,24 +4619,27 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
     shortener = get_shortener()
     ar_ok = "✅" if shortener.arolink_configured else "❌"
 
+    next_tag = db.preview_next_channel_no(DB_PATH)
     lines = [
         "<blockquote><b>📋 Batch Link Queue &amp; Auto-Poster</b></blockquote>",
         "<blockquote>"
-        f"⏳ <b>Pending:</b> <b>{counts['pending']}</b> | ✅ <b>Posted:</b> <b>{counts['posted']}</b> | ❌ <b>Expired:</b> <b>{counts['expired']}</b>\n"
+        f"⏳ <b>Pending:</b> <b>{counts['pending']}</b> | ✅ <b>Posted:</b> <b>{counts['posted']}</b> | 🏷️ <b>Next Channel Tag:</b> <b>#{next_tag}</b>\n"
         f"⏱️ <b>Auto-Post:</b> {'🟢 ON' if enabled else '⏸️ PAUSED'} • {period_icon} <b>{period_lbl} ({ist_now.strftime('%H:%M IST')})</b>: every <b>{format_interval_label(interval_min)}</b> • Next: <b>{next_run_str}</b>\n"
         f"🗓️ {format_schedule_summary()}\n"
         f"🔗 <b>Shortener:</b> AroLinks {ar_ok} (1-page ad)</blockquote>",
     ]
 
     if pending:
-        lines.append("<blockquote><b>Upcoming Numbered Queue:</b>")
+        lines.append("<blockquote><b>Upcoming Pending Queue:</b>")
         for r in pending[:20]:
             label = html.escape((row_get(r, "channel_name") or "").strip())
             lnk = html.escape((r["link"] or "").strip())
+            existing_ch = db.get_channel_by_link(DB_PATH, r["link"] or "")
+            tag_hint = f" [Channel #{get_channel_no(existing_ch)}]" if existing_ch and row_get(existing_ch, "channel_no") else ""
             if label:
-                lines.append(f"<b>#{r['id']}.</b> {label} — <code>{lnk}</code>")
+                lines.append(f"<b>Q#{r['id']}.</b> {label}{tag_hint} — <code>{lnk}</code>")
             else:
-                lines.append(f"<b>#{r['id']}.</b> <code>{lnk}</code>")
+                lines.append(f"<b>Q#{r['id']}.</b>{tag_hint} <code>{lnk}</code>")
         if counts["pending"] > 20:
             lines.append(f"<i>…and {counts['pending'] - 20} more pending links</i>")
         lines[-1] += "</blockquote>"
@@ -4597,8 +4691,9 @@ async def cmd_postnow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     )
     ok, msg_info, info = await publish_queued_link(ctx.bot, queue_id=target_qid)
     if ok and info:
+        ch_no = info.get("channel_no") or info.get("channel_id") or info["queue_id"]
         await status_msg.edit_text(
-            f"🎉 <b>Posted Queued Link #{info['queue_id']} Successfully!</b>\n\n"
+            f"🎉 <b>Posted Channel #{ch_no} Successfully!</b> (Queue Q#{info['queue_id']})\n\n"
             f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
             f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>\n"
             f"📢 <b>Main Channel:</b> <code>{html.escape(info['target'])}</code> (Msg <code>#{info['msg_id']}</code>)",
@@ -4733,10 +4828,11 @@ async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("⏳ Posting next queued link...")
         ok, msg_info, info = await publish_queued_link(ctx.bot)
         if ok and info:
+            ch_no = info.get("channel_no") or info.get("channel_id") or info["queue_id"]
             await ctx.bot.send_message(
                 chat_id=query.message.chat_id,
                 text=(
-                    f"🎉 <b>Posted Queued Link #{info['queue_id']}!</b>\n"
+                    f"🎉 <b>Posted Channel #{ch_no}!</b> (Queue Q#{info['queue_id']})\n"
                     f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
                     f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>"
                 ),
@@ -4812,6 +4908,7 @@ async def cb_view_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
         photos=photos,
         existing_arolink=row_get(channel, "arolink_url") or "",
         channel_id=channel_id,
+        channel_number=get_channel_no(channel),
         edit_query=query,
     )
 
@@ -4833,7 +4930,7 @@ async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         return await send_mandatory_channels_prompt(query, ctx, unjoined, "menu")
 
     channels = get_active_channels_cached()
-    sort_by = ctx.user_data.get("menu_sort", "videos_desc") if ctx.user_data is not None else "videos_desc"
+    sort_by = ctx.user_data.get("menu_sort", "num_asc") if ctx.user_data is not None else "num_asc"
     page = ctx.user_data.get("menu_page", 0) if ctx.user_data is not None else 0
     if channels:
         total_pages = max(1, (len(channels) + MENU_PAGE_SIZE - 1) // MENU_PAGE_SIZE)
@@ -4862,17 +4959,17 @@ async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cb_menu_sort(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle sorting the /menu channel list (Most Videos vs Latest Added)."""
+    """Handle sorting the /menu channel list (Order #1 -> Latest vs Latest First)."""
     query = update.callback_query
-    sort_mode = query.data.split(":", 1)[1] if ":" in query.data else "videos_desc"
+    sort_mode = query.data.split(":", 1)[1] if ":" in query.data else "num_asc"
     if ctx.user_data is not None:
         ctx.user_data["menu_sort"] = sort_mode
         ctx.user_data["menu_page"] = 0
 
     if sort_mode == "newest":
-        await query.answer("🆕 Sorted by Latest Added")
+        await query.answer("🆕 Sorted by Latest First")
     else:
-        await query.answer("🎬 Sorted by Most Videos")
+        await query.answer("🔢 Sorted #1 → Latest")
 
     channels = get_active_channels_cached()
     if not channels:
@@ -4904,7 +5001,7 @@ async def cb_menu_page(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     total_pages = max(1, (len(channels) + MENU_PAGE_SIZE - 1) // MENU_PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
-    sort_by = ctx.user_data.get("menu_sort", "videos_desc") if ctx.user_data is not None else "videos_desc"
+    sort_by = ctx.user_data.get("menu_sort", "num_asc") if ctx.user_data is not None else "num_asc"
     if ctx.user_data is not None:
         ctx.user_data["menu_page"] = page
 
@@ -5024,14 +5121,15 @@ async def ac_get_chat_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         admin_id,
         chat_id=chat_id,
     )
+    ch_no = db.ensure_channel_number(DB_PATH, channel_id)
     invalidate_channel_cache()
     ctx.user_data.clear()
 
     protection_status = "<b>Enabled ✅ (Join-Request Firewall Active)</b>" if chat_id else "<i>Disabled (Standard link)</i>"
     await update.message.reply_text(
-        f"✅ <b>Channel added!</b> (ID: <code>{channel_id}</code>)\n\n"
+        f"✅ <b>Channel added!</b> (Tag: <code>#{ch_no}</code>)\n\n"
         f"🛡️ Anti-Leak Protection: {protection_status}\n\n"
-        "📢 Ready to broadcast? Use /post to publish an announcement to your Main Channel with a buy button!",
+        "📢 Ready to broadcast? Use /post to publish an announcement to your Main Channel!",
         parse_mode=ParseMode.HTML,
     )
     return ConversationHandler.END
@@ -5042,9 +5140,10 @@ async def ac_get_chat_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _build_edit_channel_card(channel) -> tuple[str, InlineKeyboardMarkup]:
-    """Build the channel edit card text (with Name + #ID tag) and action keyboard."""
+    """Build the channel edit card text (with Name + canonical #tag) and action keyboard."""
     channel_id = channel["id"]
-    safe_name = html.escape((channel["name"] or f"Channel #{channel_id}").strip())
+    ch_no = get_channel_no(channel)
+    safe_name = html.escape((channel["name"] or f"Channel #{ch_no}").strip())
     safe_link = html.escape((channel["link"] or "").strip())
     buttons = [
         [InlineKeyboardButton("📛 Name",             callback_data="edit_field:name")],
@@ -5066,8 +5165,8 @@ def _build_edit_channel_card(channel) -> tuple[str, InlineKeyboardMarkup]:
 
     status_str = "✅ Active" if channel["is_active"] else "❌ Inactive"
     text = (
-        f"✏️ <b>Editing Channel:</b> <b>{safe_name}</b> (<code>#{channel_id}</code>)\n"
-        f"• <b>Channel ID:</b> <code>#{channel_id}</code> • {status_str}\n"
+        f"✏️ <b>Editing Channel:</b> <b>{safe_name}</b> (<code>#{ch_no}</code>)\n"
+        f"• <b>Channel Tag:</b> <code>#{ch_no}</code> • {status_str}\n"
         f"• <b>Link:</b> <code>{safe_link}</code>\n\n"
         f"What do you want to change?"
     )
@@ -5078,19 +5177,19 @@ async def cmd_editchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
     if not is_admin(update.effective_user.id):
         return ConversationHandler.END
 
-    # Support direct jump: /editchannel 67 or /editchannel #67
+    # Support direct jump: /editchannel 5 or /editchannel #5 (resolves canonical channel_no first)
     if ctx.args:
         raw_id = ctx.args[0].strip().lstrip("#")
         if raw_id.isdigit():
-            channel_id = int(raw_id)
-            channel = db.get_channel(DB_PATH, channel_id)
+            lookup_num = int(raw_id)
+            channel = db.get_channel_by_number(DB_PATH, lookup_num) or db.get_channel(DB_PATH, lookup_num)
             if not channel:
                 await update.message.reply_text(
-                    f"❌ Channel <code>#{channel_id}</code> not found.",
+                    f"❌ Channel <code>#{lookup_num}</code> not found.",
                     parse_mode=ParseMode.HTML,
                 )
                 return ConversationHandler.END
-            ctx.user_data["edit_channel_id"] = channel_id
+            ctx.user_data["edit_channel_id"] = int(channel["id"])
             text, keyboard = _build_edit_channel_card(channel)
             await update.message.reply_text(
                 text, parse_mode=ParseMode.HTML, reply_markup=keyboard, disable_web_page_preview=True
@@ -5103,7 +5202,7 @@ async def cmd_editchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
         return ConversationHandler.END
     await update.message.reply_text(
         f"✏️ <b>Edit Channel</b> ({len(channels)} active)\n\n"
-        f"Select an active channel below (or send <code>/editchannel #ID</code> to jump directly):",
+        f"Select an active channel below (or send <code>/editchannel #num</code> to jump directly):",
         parse_mode=ParseMode.HTML,
         reply_markup=admin_channel_keyboard(channels, "edit_select", page=0),
     )
@@ -5137,7 +5236,8 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     ctx.user_data["edit_field"] = field
     channel_id = ctx.user_data["edit_channel_id"]
     channel = db.get_channel(DB_PATH, channel_id)
-    safe_ch_name = html.escape((channel["name"] if channel else f"Channel #{channel_id}") or f"Channel #{channel_id}")
+    ch_no = get_channel_no(channel) if channel else channel_id
+    safe_ch_name = html.escape((channel["name"] if channel else f"Channel #{ch_no}") or f"Channel #{ch_no}")
 
     if field in ("toggle_active", "repost_main"):
         if not channel:
@@ -5148,21 +5248,23 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             db.update_channel(DB_PATH, channel_id, is_active=0)
             invalidate_channel_cache()
             await query.edit_message_text(
-                f"🔴 Channel <b>{safe_ch_name}</b> (<code>#{channel_id}</code>) deactivated ❌",
+                f"🔴 Channel <b>{safe_ch_name}</b> (<code>#{ch_no}</code>) deactivated ❌",
                 parse_mode=ParseMode.HTML,
             )
             return ConversationHandler.END
 
-        # Reactivating (or reposting to Main Channel): activate & republish post with original image!
+        # Reactivating (or reposting to Main Channel): activate & republish post with canonical #ch_no!
         await query.edit_message_text(
-            f"⏳ Reactivating <b>{safe_ch_name}</b> (<code>#{channel_id}</code>) and sending post to Main Channel...",
+            f"⏳ Reactivating <b>{safe_ch_name}</b> (<code>#{ch_no}</code>) and sending post to Main Channel...",
             parse_mode=ParseMode.HTML,
         )
         ok, info, msg_id = await republish_channel_post(ctx.bot, channel_id)
         if ok:
+            ch_after_pub = db.get_channel(DB_PATH, channel_id) or channel
+            ch_no = get_channel_no(ch_after_pub)
             await query.edit_message_text(
-                f"✅ <b>{safe_ch_name}</b> (<code>#{channel_id}</code>) Activated &amp; Posted to Main Channel!\n\n"
-                f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
+                f"✅ <b>{safe_ch_name}</b> (<code>#{ch_no}</code>) Activated &amp; Posted to Main Channel!\n\n"
+                f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{ch_no}</code>)\n"
                 f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
                 f"• <b>Link Delivery:</b> AroLinks enabled inside bot (only 1 page ad)",
                 parse_mode=ParseMode.HTML,
@@ -5171,19 +5273,18 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             return ConversationHandler.END
 
         if info == "NEED_MEDIA":
+            ch_no = db.ensure_channel_number(DB_PATH, channel_id)
             ctx.user_data["edit_field"] = "repost_media"
             await query.edit_message_text(
-                f"🟢 <b>{safe_ch_name}</b> (<code>#{channel_id}</code>) is now Active!\n\n"
+                f"🟢 <b>{safe_ch_name}</b> (<code>#{ch_no}</code>) is now Active!\n\n"
                 f"📸🎬 <b>Send the Photo or Video</b> to publish this channel's post to the Main Channel "
-                f"(or type <code>skip</code> for a text-only post):\n\n"
-                f"✨ <i>Uses the exact same Channel ID (<code>#{channel_id}</code>), so all previous buyers "
-                f"automatically get the direct channel link without paying again!</i>",
+                f"(or type <code>skip</code> for a text-only post):",
                 parse_mode=ParseMode.HTML,
             )
             return EC_VALUE
 
         await query.edit_message_text(
-            f"🟢 <b>{safe_ch_name}</b> (<code>#{channel_id}</code>) is now Active ✅, but could not auto-post to Main Channel:\n"
+            f"🟢 <b>{safe_ch_name}</b> (<code>#{ch_no}</code>) is now Active ✅, but could not auto-post to Main Channel:\n"
             f"<code>{html.escape(str(info))}</code>",
             parse_mode=ParseMode.HTML,
         )
@@ -5197,7 +5298,7 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         "chat_id": "Channel Chat ID (e.g. -1001234567890 or type 'none' to remove)",
     }
     await query.message.reply_text(
-        f"✏️ Editing <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
+        f"✏️ Editing <b>{safe_ch_name}</b> (<code>#{ch_no}</code>)\n"
         f"Enter the {labels.get(field, field)}:",
         parse_mode=ParseMode.HTML,
     )
@@ -5238,12 +5339,13 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             allow_text_only=True,
         )
         ch_after = db.get_channel(DB_PATH, channel_id)
-        safe_ch_name = html.escape((ch_after["name"] if ch_after else f"Channel #{channel_id}") or f"Channel #{channel_id}")
+        ch_no = get_channel_no(ch_after) if ch_after else channel_id
+        safe_ch_name = html.escape((ch_after["name"] if ch_after else f"Channel #{ch_no}") or f"Channel #{ch_no}")
         ctx.user_data.clear()
         if ok:
             await msg.reply_text(
                 f"🎉 <b>Post Published to Main Channel!</b>\n\n"
-                f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
+                f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{ch_no}</code>)\n"
                 f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
                 f"• <b>Link Delivery:</b> AroLinks enabled inside bot (only 1 page ad)",
                 parse_mode=ParseMode.HTML,
@@ -5267,16 +5369,17 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     if field == "link":
         db.update_channel(DB_PATH, channel_id, link=value, is_active=1, arolink_url="")
+        ch_no = db.ensure_channel_number(DB_PATH, channel_id)
         invalidate_channel_cache()
         updated_ch = db.get_channel(DB_PATH, channel_id) or was_channel
-        safe_ch_name = html.escape((updated_ch["name"] if updated_ch else f"Channel #{channel_id}") or f"Channel #{channel_id}")
+        safe_ch_name = html.escape((updated_ch["name"] if updated_ch else f"Channel #{ch_no}") or f"Channel #{ch_no}")
         if was_inactive:
             ok, info, msg_id = await republish_channel_post(ctx.bot, channel_id)
             if ok:
                 ctx.user_data.clear()
                 await update.message.reply_text(
                     f"✅ <b>Link updated, channel reactivated, and post re-published to Main Channel!</b>\n\n"
-                    f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)\n"
+                    f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{ch_no}</code>)\n"
                     f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
                     f"• <b>Shortener:</b> AroLinks refreshed",
                     parse_mode=ParseMode.HTML,
@@ -5287,14 +5390,15 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         invalidate_channel_cache()
 
     updated_ch = db.get_channel(DB_PATH, channel_id) or was_channel
-    safe_ch_name = html.escape((updated_ch["name"] if updated_ch else f"Channel #{channel_id}") or f"Channel #{channel_id}")
+    ch_no = get_channel_no(updated_ch) if updated_ch else channel_id
+    safe_ch_name = html.escape((updated_ch["name"] if updated_ch else f"Channel #{ch_no}") or f"Channel #{ch_no}")
     ctx.user_data.clear()
     await update.message.reply_text(
         f"✅ <b>Channel updated successfully!</b>\n\n"
-        f"🏷️ <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{channel_id}</code>)",
+        f"🏷️ <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{ch_no}</code>)",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"📢 Repost #{channel_id} to Main Channel Now", callback_data=f"reactivate_ch:{channel_id}")]
+            [InlineKeyboardButton(f"📢 Repost #{ch_no} to Main Channel Now", callback_data=f"reactivate_ch:{channel_id}")]
         ]),
     )
     return ConversationHandler.END
@@ -5440,20 +5544,23 @@ async def cb_reactivate_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
     }
     is_multi_alert = len(reactivate_targets) > 1
 
-    ch_safe_name = html.escape(channel["name"] or f"Channel #{channel_id}")
+    ch_no = get_channel_no(channel)
+    ch_safe_name = html.escape(channel["name"] or f"Channel #{ch_no}")
     if not is_multi_alert:
         await query.edit_message_text(
-            f"⏳ Reactivating <b>{ch_safe_name}</b> and sending post to Main Channel...",
+            f"⏳ Reactivating <b>{ch_safe_name}</b> (<code>#{ch_no}</code>) and sending post to Main Channel...",
             parse_mode=ParseMode.HTML,
         )
 
     ok, info, msg_id = await republish_channel_post(
         ctx.bot, channel_id, allow_text_only=allow_text_only
     )
+    ch_refreshed = await db_get_channel(channel_id) or channel
+    ch_no = get_channel_no(ch_refreshed)
     if ok:
         result_text = (
             f"✅ <b>{ch_safe_name} Activated &amp; Re-Posted to Main Channel!</b>\n\n"
-            f"• <b>Channel ID:</b> <code>#{channel_id}</code>\n"
+            f"• <b>Channel Tag:</b> <code>#{ch_no}</code>\n"
             f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
             f"• <b>/menu Status:</b> 🟢 Active\n"
             f"• <b>Shortener:</b> AroLinks enabled inside bot (only 1 page ad)"
@@ -5461,20 +5568,20 @@ async def cb_reactivate_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         result_markup = None
     elif info == "NEED_MEDIA":
         result_text = (
-            f"🟢 <b>{ch_safe_name} (ID #{channel_id}) is now Active in /menu!</b>\n\n"
+            f"🟢 <b>{ch_safe_name} (Tag #{ch_no}) is now Active in /menu!</b>\n\n"
             f"ℹ️ No saved image/video was found for its old post. You can either:\n"
             f"• Tap <b>📝 Repost Text-Only Post Now</b> below to resend immediately without an image, OR\n"
-            f"• Run <code>/editchannel</code> → select <b>{ch_safe_name}</b> → tap <b>📢 Repost to Main Channel</b> to attach a fresh image."
+            f"• Run <code>/editchannel #{ch_no}</code> → tap <b>📢 Repost to Main Channel</b>."
         )
         result_markup = InlineKeyboardMarkup([
             [InlineKeyboardButton(
-                f"📝 Repost Text-Only Post Now (#{channel_id})",
+                f"📝 Repost Text-Only Post Now (#{ch_no})",
                 callback_data=f"reactivate_text:{channel_id}",
             )]
         ])
     else:
         result_text = (
-            f"⚠️ Channel <b>{ch_safe_name}</b> (<code>#{channel_id}</code>) activated, "
+            f"⚠️ Channel <b>{ch_safe_name}</b> (<code>#{ch_no}</code>) activated, "
             f"but could not post to Main Channel: <code>{html.escape(str(info))}</code>"
         )
         result_markup = None
@@ -5488,7 +5595,7 @@ async def cb_reactivate_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
                 for btn in row:
                     if btn.callback_data == f"reactivate_ch:{channel_id}":
                         new_row.append(InlineKeyboardButton(
-                            f"✅ Reactivated & Reposted #{channel_id} (Msg #{msg_id})",
+                            f"✅ Reactivated & Reposted #{ch_no} (Msg #{msg_id})",
                             callback_data="menu_noop",
                         ))
                     else:
@@ -5571,10 +5678,12 @@ async def cb_del_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         return
     await query.answer()
     channel_id = int(query.data.split(":")[1])
+    ch = db.get_channel(DB_PATH, channel_id)
+    ch_tag = get_channel_admin_tag(ch) if ch else f"#{channel_id}"
     db.delete_channel(DB_PATH, channel_id)
     invalidate_channel_cache()
     _MONITOR_NOTIFIED_DEAD.pop(channel_id, None)
-    await query.edit_message_text(f"✅ Channel #{channel_id} deactivated (removed from /menu; no posts deleted).")
+    await query.edit_message_text(f"✅ Channel {ch_tag} deactivated (removed from /menu; no posts deleted).")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -5589,16 +5698,24 @@ async def cmd_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("No channels in database.")
         return
 
+    ordered = sorted(
+        channels,
+        key=lambda c: (
+            0 if row_get(c, "is_active", 1) else 1,
+            0 if row_get(c, "channel_no") is not None else 1,
+            get_channel_no(c),
+            int(c["id"]),
+        ),
+    )
+
     chunks: list[str] = []
-    current = f"📋 <b>All Channels ({len(channels)} total)</b>\n"
-    for c in channels:
+    current = f"📋 <b>All Channels ({len(ordered)} total)</b>\n"
+    for c in ordered:
         status = "✅ Active" if c["is_active"] else "❌ Inactive"
-        has_cid = "chat_id" in c.keys() and c["chat_id"]
-        cid_info = f"<code>{c['chat_id']}</code> (Join-Request Protected 🛡️)" if has_cid else "Not set (Static link)"
+        tag = get_channel_admin_tag(c)
         entry = (
-            f"\n<b>[{c['id']}] {html.escape(c['name'] or '')}</b> — {status}\n"
-            f"   📅 {c['created_at'][:10]} | 📊 {html.escape(str(row_get(c, 'media_counts') or 'N/A'))}\n"
-            f"   🔗 {html.escape(c['link'] or '')}\n"
+            f"\n<b>[{tag}] {html.escape(c['name'] or '')}</b> — {status}\n"
+            f"   📅 {c['created_at'][:10]} | 🔗 {html.escape(c['link'] or '')}\n"
         )
         if len(current) + len(entry) > 3800:
             chunks.append(current)
@@ -5705,13 +5822,15 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     shortener = get_shortener()
     ar_ok = "✅" if shortener.arolink_configured else "❌"
 
+    next_tag = await asyncio.to_thread(db.preview_next_channel_no, DB_PATH)
     summary_text = (
         "<blockquote><b>📊 Bot &amp; Queue Statistics</b></blockquote>\n"
         "<blockquote>"
         f"👥 Total Users:      <b>{stats['total_users']}</b>\n"
         f"✅ Active Users:     <b>{stats['active_users']}</b>\n"
         f"📌 Total Channels:   <b>{stats['total_channels']}</b>\n"
-        f"🟢 Active Channels:  <b>{stats['active_channels']}</b></blockquote>\n"
+        f"🟢 Active Channels:  <b>{stats['active_channels']}</b>\n"
+        f"🏷️ Next Channel Tag: <b>#{next_tag}</b></blockquote>\n"
         "<blockquote><b>📋 Batch Link Queue (/add_links):</b>\n"
         f"⏳ Pending Links:    <b>{q_counts['pending']}</b>\n"
         f"✅ Posted Links:     <b>{q_counts['posted']}</b>\n"
@@ -5721,6 +5840,63 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"🔗 Shortener:        AroLinks {ar_ok} (1-page ad)</blockquote>"
     )
     await update.message.reply_text(summary_text, parse_mode=ParseMode.HTML)
+
+
+async def cmd_freshstart(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command /freshstart — reset channels, queue & post numbering cleanly from #1."""
+    if not is_admin(update.effective_user.id):
+        return
+    stats = await asyncio.to_thread(db.get_stats, DB_PATH)
+    q_counts = await asyncio.to_thread(db.get_queue_counts, DB_PATH)
+    next_tag = await asyncio.to_thread(db.preview_next_channel_no, DB_PATH)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚠️ Yes, Reset Channels & Queue to #1", callback_data="freshstart:confirm")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="freshstart:cancel")],
+    ])
+    await update.message.reply_text(
+        "⚠️ <b>Fresh Start — Reset Channel &amp; Post Tracking to #1</b>\n\n"
+        f"<b>Will be cleared:</b>\n"
+        f"• Channels: <b>{stats['total_channels']}</b> (Active: {stats['active_channels']}, Next Tag: #{next_tag})\n"
+        f"• Queue Links: <b>{q_counts['total']}</b> (Pending: {q_counts['pending']}, Posted: {q_counts['posted']})\n"
+        f"• Post History logs in DB\n\n"
+        f"<b>Will be kept safely:</b>\n"
+        f"• 👥 All registered Users (<b>{stats['total_users']}</b>) &amp; bans\n"
+        f"• ⚙️ Main Channel, AroLinks token, Mandatory Channels &amp; IST Day/Night schedule\n\n"
+        "<i>After reset, the very next channel added/posted will be <b>#1</b> across Posts, /menu, Unlock Cards &amp; Admin!</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
+async def cb_freshstart(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not is_admin(query.from_user.id):
+        await query.answer("⛔ Admin only.", show_alert=True)
+        return
+    action = query.data.split(":", 1)[1] if ":" in query.data else "cancel"
+    if action != "confirm":
+        await query.answer("Cancelled")
+        await query.edit_message_text("❌ Fresh start cancelled. No data was modified.")
+        return
+
+    await query.answer("🔄 Resetting tracking to #1...")
+    async with _QUEUE_POST_LOCK:
+        old = await asyncio.to_thread(db.reset_channel_tracking_from_scratch, DB_PATH)
+        invalidate_channel_cache()
+        _MONITOR_NOTIFIED_DEAD.clear()
+        _MONITOR_NOTIFIED_QUEUE_DEAD.clear()
+        _channel_consecutive_failures.clear()
+        _SHORTEN_LOCKS.clear()
+        _LINK_ALIVE_CACHE.clear()
+
+    await query.edit_message_text(
+        "✅ <b>Fresh Start Complete — Tracking Reset to #1!</b>\n\n"
+        f"🗑️ Cleared <b>{old['channels']}</b> channel(s), <b>{old['link_queue']}</b> queue entry(s), "
+        f"and <b>{old['posts']}</b> post log(s).\n"
+        f"🏷️ Next Channel Tag is now <b>#1</b> everywhere (Main Channel Posts, /menu, Unlock Card &amp; Admin).\n\n"
+        "📥 Send your links with /add_links whenever you're ready!",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -6207,9 +6383,16 @@ async def render_post_preview(message, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     link_mode = ctx.user_data.get("free_link_mode", "direct")
 
     ch_id = channel["id"] if channel else ctx.user_data.get("post_channel_id", "")
+    ch_no = (
+        db.ensure_channel_number(DB_PATH, int(ch_id))
+        if str(ch_id).isdigit() and channel
+        else (get_channel_no(channel) if channel else None)
+    )
+    if channel:
+        channel = db.get_channel(DB_PATH, int(ch_id)) or channel
     ch_name = channel["name"] if channel else "VIP Channel"
     safe_ch_name = html.escape(str(ch_name))
-    ch_id_tag = f" (<code>#{ch_id}</code>)" if ch_id else ""
+    ch_id_tag = f" (<code>#{ch_no}</code>)" if ch_no else ""
     custom_text = ctx.user_data.get("post_text") or ""
 
     photos_val, videos_val = inspector.parse_counts_from_media_text(
@@ -6219,10 +6402,10 @@ async def render_post_preview(message, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         ch_name,
         videos_val,
         photos_val,
-        channel_number=int(ch_id) if str(ch_id).isdigit() else None,
+        channel_number=ch_no,
         custom_text=custom_text,
     )
-    btn_num = f" #{ch_id}" if ch_id else ""
+    btn_num = f" #{ch_no}" if ch_no else ""
     preview_kb = InlineKeyboardMarkup([
         [InlineKeyboardButton(f"🔓 Get Channel{btn_num} Link Now 🚀", url=f"https://t.me/{bot_username}?start=c_{ch_id}")]
     ])
@@ -6340,10 +6523,11 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
         cross_price_inr=cross_price,
     )
 
+    ch_no = db.ensure_channel_number(DB_PATH, int(channel_id))
     bot_username = BOT_USERNAME
     channel_keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(
-            f"🔓 Get Channel #{channel_id} Link Now 🚀",
+            f"🔓 Get Channel #{ch_no} Link Now 🚀",
             url=f"https://t.me/{bot_username}?start=c_{channel_id}",
         )]
     ])
@@ -6401,10 +6585,10 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
 
         button_link_info = f"https://t.me/{bot_username}?start=c_{channel_id}"
 
-        safe_pub_ch_name = html.escape(str(channel["name"] if channel else f"Channel #{channel_id}"))
+        safe_pub_ch_name = html.escape(str(channel["name"] if channel else f"Channel #{ch_no}"))
         await query.edit_message_text(
             f"🎉 <b>Post Successfully Published!</b>\n\n"
-            f"🏷️ <b>Channel:</b> <b>{safe_pub_ch_name}</b> (<code>#{channel_id}</code>)\n"
+            f"🏷️ <b>Channel:</b> <b>{safe_pub_ch_name}</b> (<code>#{ch_no}</code>)\n"
             f"📌 <b>Post ID:</b> <code>{post_id}</code>\n"
             f"📢 <b>Target Channel:</b> {html.escape(str(target))}\n"
             f"🔢 <b>Message ID:</b> <code>{msg.message_id}</code>\n"
@@ -6451,9 +6635,10 @@ async def cmd_posts(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     lines = ["📢 <b>Recent Broadcast Posts</b>\n"]
     for p in posts:
-        safe_p_name = html.escape(str(p["channel_name"] or f"Channel #{p['channel_id']}"))
+        p_ch_no = row_get(p, "channel_no") or p["channel_id"]
+        safe_p_name = html.escape(str(p["channel_name"] or f"Channel #{p_ch_no}"))
         lines.append(
-            f"<b>[Post #{p['id']}] {safe_p_name}</b> (<code>#{p['channel_id']}</code>)\n"
+            f"<b>[Post #{p['id']}] {safe_p_name}</b> (<code>#{p_ch_no}</code>)\n"
             f"  📢 Target: <code>{html.escape(str(p['target_channel'] or ''))}</code> | "
             f"📅 {p['created_at'][:16]} | 🔢 Msg ID: {p['channel_msg_id'] or 'N/A'}\n"
         )
@@ -6709,9 +6894,10 @@ async def post_init(app: Application) -> None:
         "ON" if inspector.is_telethon_configured() else "web-fallback",
     )
 
-    # 2. Recover deleted post photo_file_ids & prune any expired/dead channels before serving /menu
+    # 2. Reconcile canonical `#` tags, recover deleted post media & prune duplicate active channels before /menu
     live_channels = None
     try:
+        await asyncio.to_thread(db.reconcile_channel_numbers, DB_PATH)
         carved_count = await asyncio.to_thread(db.recover_deleted_posts_from_sqlite_bytes, DB_PATH)
         if carved_count:
             logger.info("Recovered %d deleted post record(s) (with photo/video file_ids) from SQLite storage.", carved_count)
@@ -6741,6 +6927,7 @@ async def post_init(app: Application) -> None:
         BotCommand("checkexpired", "Check queue (auto-delete expired) & posted channels"),
         BotCommand("dellink", "Remove a numbered link from the queue"),
         BotCommand("setinterval", "Set Day/Night IST auto-post intervals (60 180)"),
+        BotCommand("freshstart", "Reset channels, queue & post # tags cleanly to #1"),
         BotCommand("post", "Manually create & broadcast a post to Main Channel"),
         BotCommand("reactivate", "Reactivate & repost deleted channels"),
         BotCommand("posts", "List broadcast posts"),
@@ -7040,6 +7227,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["checkexpired", "checkqueue", "scanexpired"], cmd_checkexpired))
     app.add_handler(CommandHandler(["dellink", "removelink"], cmd_dellink))
     app.add_handler(CommandHandler("setinterval",    cmd_setinterval))
+    app.add_handler(CommandHandler(["freshstart", "resettracking"], cmd_freshstart))
     app.add_handler(CommandHandler("mandatory",      cmd_mandatory))
     app.add_handler(CommandHandler("posts",          cmd_posts))
     app.add_handler(CommandHandler(["clearposts", "delposts"], cmd_clearposts))
@@ -7059,6 +7247,7 @@ def main() -> None:
 
     # Inline button callbacks
     app.add_handler(CallbackQueryHandler(cb_queue_action, pattern=r"^queue_act:"))
+    app.add_handler(CallbackQueryHandler(cb_freshstart, pattern=r"^freshstart:"))
     app.add_handler(CallbackQueryHandler(cb_check_subscription, pattern=r"^check_sub:"))
     app.add_handler(CallbackQueryHandler(cb_view_channel,  pattern=r"^view:"))
     app.add_handler(CallbackQueryHandler(cb_get_link,      pattern=r"^getlink:"))

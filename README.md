@@ -93,9 +93,10 @@ MAIN_CHANNEL_ID=-100...
 | `/queue` | View pending/posted numbered links, current IST Day/Night mode & controls |
 | `/postnow [num]` | Immediately inspect & post the next queued link (or specific `#num`) |
 | `/checkexpired` | Scan pending queue (auto-delete expired) & posted channels (alert with post details) |
-| `/dellink <num>` | Remove a numbered link from the queue |
+| `/dellink <num>` | Remove a queue slot from the pending queue |
 | `/setinterval <day> <night>` | Configure IST Day/Night intervals (e.g. `/setinterval 60 180`, `/setinterval 45`, or `/setinterval default`) |
-| `/stats` | View bot users, active channels, queue counts, IST schedule & AroLinks status |
+| `/freshstart` | Reset channels, queue & post `#` tags cleanly from `#1` (preserves users & settings) |
+| `/stats` | View bot users, active channels, next `#` tag, queue counts, IST schedule & AroLinks status |
 | `/checklinks` | Validate channel links & detect duplicates |
 | `/editchannel` / `/delchannel` / `/channels` | Manage active channels in `/menu` |
 
