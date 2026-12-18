@@ -95,6 +95,10 @@ MANDATORY_CHANNELS = [
     int(x.strip()) for x in MANDATORY_CHANNELS_RAW.split(",") if x.strip()
 ]
 ADMIN_CONTACT      = os.getenv("ADMIN_CONTACT", "@videos69_Admin_Bot")
+HOW_TO_GET_LINK_GUIDE_URL = os.getenv(
+    "HOW_TO_GET_LINK_GUIDE_URL",
+    "https://t.me/+m4DXG87dAow2MWQ1",
+).strip()
 
 SHARED_DB_PATH = os.getenv("SHARED_PREMIUM_DB", "/home/ubuntu/premium_shared.db")
 _known_users_cache: dict[int, str] = {}
@@ -483,6 +487,34 @@ def build_channel_post_caption(
         f"<i>⚡ Only 1 page ad is there — after 1 page, you will get the required link!</i>\n\n"
         f"👇 <i>Tap the button below to unlock the final channel link:</i>"
     )
+
+
+def build_channel_post_keyboard(
+    deep_link: str,
+    channel_number: Optional[int] = None,
+) -> InlineKeyboardMarkup:
+    """
+    Build the shared inline keyboard attached to every Main Channel post:
+      Row 1: [🔓 Get Channel #<N> Link Now 🚀] -> bot deep link
+      Row 2: [📖 How to Get Link (Guide)]      -> guide channel URL (when configured)
+    """
+    num_int = (
+        int(channel_number)
+        if (channel_number is not None and str(channel_number).isdigit())
+        else 0
+    )
+    num_badge = f" #{num_int}" if num_int > 0 else ""
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(f"🔓 Get Channel{num_badge} Link Now 🚀", url=deep_link)]
+    ]
+    if HOW_TO_GET_LINK_GUIDE_URL and HOW_TO_GET_LINK_GUIDE_URL.startswith(("http://", "https://")):
+        rows.append([
+            InlineKeyboardButton(
+                "📖 How to Get Link (Guide)",
+                url=HOW_TO_GET_LINK_GUIDE_URL,
+            )
+        ])
+    return InlineKeyboardMarkup(rows)
 
 
 def build_bot_shortener_delivery_card(
@@ -1487,9 +1519,7 @@ async def publish_queued_link(
         # 4. Build attractive Main Channel post using the canonical `#ch_no` & deep link `?start=c_<channel_id>`
         post_text = build_channel_post_caption(ch_name, videos_str, photos_str, channel_number=ch_no)
         deep_link = f"https://t.me/{BOT_USERNAME}?start=c_{channel_id}"
-        post_markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"🔓 Get Channel #{ch_no} Link Now 🚀", url=deep_link)]
-        ])
+        post_markup = build_channel_post_keyboard(deep_link, channel_number=ch_no)
 
         try:
             try:
@@ -2683,12 +2713,10 @@ async def republish_channel_post(
         channel_number=ch_no,
         custom_text=custom_text,
     )
-    channel_keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            f"🔓 Get Channel #{ch_no} Link Now 🚀",
-            url=f"https://t.me/{bot_username}?start=c_{channel_id}",
-        )]
-    ])
+    channel_keyboard = build_channel_post_keyboard(
+        f"https://t.me/{bot_username}?start=c_{channel_id}",
+        channel_number=ch_no,
+    )
     if photo_file_id and len(final_caption) > 1024:
         final_caption = final_caption[:1020] + "..."
 
@@ -6405,10 +6433,10 @@ async def render_post_preview(message, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         channel_number=ch_no,
         custom_text=custom_text,
     )
-    btn_num = f" #{ch_no}" if ch_no else ""
-    preview_kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"🔓 Get Channel{btn_num} Link Now 🚀", url=f"https://t.me/{bot_username}?start=c_{ch_id}")]
-    ])
+    preview_kb = build_channel_post_keyboard(
+        f"https://t.me/{bot_username}?start=c_{ch_id}",
+        channel_number=ch_no,
+    )
     if photo_file_id and len(preview_caption) > 1024:
         preview_caption = preview_caption[:1020] + "..."
 
@@ -6525,12 +6553,10 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
 
     ch_no = db.ensure_channel_number(DB_PATH, int(channel_id))
     bot_username = BOT_USERNAME
-    channel_keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            f"🔓 Get Channel #{ch_no} Link Now 🚀",
-            url=f"https://t.me/{bot_username}?start=c_{channel_id}",
-        )]
-    ])
+    channel_keyboard = build_channel_post_keyboard(
+        f"https://t.me/{bot_username}?start=c_{channel_id}",
+        channel_number=ch_no,
+    )
 
     # 2. Send to Channel (Telegram native channel identity)
     try:

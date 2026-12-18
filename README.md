@@ -33,7 +33,9 @@ Bot shortens final channel link via AroLinks (1 page ad)
        │
        ▼
 Bot publishes Main Channel post (unique spotlight Channel Name + #N + "only 1 page ad" note)
-with 1 button: [🔓 Get Channel #N Link Now 🚀] -> t.me/<Bot>?start=q_<N>
+with 2 buttons:
+  • [🔓 Get Channel #N Link Now 🚀] -> t.me/<Bot>?start=c_<channel_id>
+  • [📖 How to Get Link (Guide)]    -> https://t.me/+m4DXG87dAow2MWQ1
        │
        ▼
 User taps button -> Bot verifies mandatory channels -> shows 1 button:
