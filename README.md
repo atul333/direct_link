@@ -30,9 +30,8 @@ Bot opens next channel -> verifies alive & extracts Channel Name -> assigns cano
        │
        ▼
 Bot publishes Main Channel post (unique spotlight Channel Name + #N + 100% Free notice)
-with 2 buttons (NO destination link exposed in Main Channel):
+with a single protected bot button (NO destination link exposed in Main Channel):
   • [🔓 Get Channel #N Link Now 🚀] -> t.me/<Bot>?start=c_<channel_id>
-  • [📖 How to Get Link (Guide)]    -> https://t.me/+m4DXG87dAow2MWQ1
        │
        ▼
 User opens bot in DM -> Bot verifies not banned + mandatory channels -> sends protect_content=True card:
@@ -75,7 +74,6 @@ AUTO_POST_NIGHT_INTERVAL_MINUTES=180
 AUTO_POST_DAY_START_HOUR=7
 AUTO_POST_NIGHT_START_HOUR=23
 MAIN_CHANNEL_ID=-100...
-HOW_TO_GET_LINK_GUIDE_URL=https://t.me/+m4DXG87dAow2MWQ1
 ```
 
 ---

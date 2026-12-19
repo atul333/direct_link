@@ -92,10 +92,6 @@ MANDATORY_CHANNELS = [
     int(x.strip()) for x in MANDATORY_CHANNELS_RAW.split(",") if x.strip()
 ]
 ADMIN_CONTACT      = os.getenv("ADMIN_CONTACT", "@videos69_Admin_Bot")
-HOW_TO_GET_LINK_GUIDE_URL = os.getenv(
-    "HOW_TO_GET_LINK_GUIDE_URL",
-    "https://t.me/+m4DXG87dAow2MWQ1",
-).strip()
 
 SHARED_DB_PATH = os.getenv("SHARED_PREMIUM_DB", "/home/ubuntu/premium_shared.db")
 _known_users_cache: dict[int, str] = {}
@@ -425,7 +421,6 @@ def build_channel_post_keyboard(
     """
     Build the shared inline keyboard attached to every Main Channel post:
       Row 1: [🔓 Get Channel #<N> Link Now 🚀] -> bot deep link
-      Row 2: [📖 How to Get Link (Guide)]      -> guide channel URL (when configured)
     """
     num_int = (
         int(channel_number)
@@ -436,13 +431,6 @@ def build_channel_post_keyboard(
     rows: list[list[InlineKeyboardButton]] = [
         [InlineKeyboardButton(f"🔓 Get Channel{num_badge} Link Now 🚀", url=deep_link)]
     ]
-    if HOW_TO_GET_LINK_GUIDE_URL and HOW_TO_GET_LINK_GUIDE_URL.startswith(("http://", "https://")):
-        rows.append([
-            InlineKeyboardButton(
-                "📖 How to Get Link (Guide)",
-                url=HOW_TO_GET_LINK_GUIDE_URL,
-            )
-        ])
     return InlineKeyboardMarkup(rows)
 
 
