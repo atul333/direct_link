@@ -372,6 +372,14 @@ def get_user(db_path: str, user_id: int) -> Optional[sqlite3.Row]:
     return row
 
 
+def is_user_banned(db_path: str, user_id: int) -> bool:
+    conn = get_connection(db_path)
+    row = conn.execute(
+        "SELECT is_banned FROM users WHERE user_id = ?", (int(user_id),)
+    ).fetchone()
+    return bool(row and row["is_banned"])
+
+
 # ── Channel helpers ────────────────────────────────────────────────────────────
 
 def _get_used_channel_numbers(conn) -> set[int]:

@@ -1,5 +1,5 @@
 """
-bot.py — Channel Link Provider Bot (Batch Queue + IST Day/Night Auto-Poster + AroLinks)
+bot.py — Channel Link Provider Bot (Free Private Access + Batch Queue + IST Day/Night Auto-Poster)
 
 Admin commands:
   /add_links      — Save a batch of channel links into DB queue with sequential numbering (#1, #2, #3...)
@@ -25,7 +25,7 @@ Admin commands:
 
 User commands:
   /start          — Welcome + register (supports deep-linking q_{queue_id}, c_{channel_id}, buy_{post_id})
-  /menu           — Browse available channels (get final link via AroLinks — 1 page ad)
+  /menu           — Browse available channels (100% Free, private protected delivery for bot users only)
   /help           — Instructions & FAQ guide
 """
 
@@ -63,7 +63,6 @@ from telegram.ext import (
 )
 
 import database as db
-import shorteners
 import channel_inspector as inspector
 from broadcast import broadcast_message
 
@@ -80,8 +79,6 @@ BOT_TOKEN                  = os.getenv("BOT_TOKEN", "")
 BOT_ID                     = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
 BOT_USERNAME               = os.getenv("BOT_USERNAME", "DirectChannelLink_A1_bot")
 IST_TZ                           = timezone(timedelta(hours=5, minutes=30), name="IST")
-AROLINK_API_TOKEN                = os.getenv("AROLINK_API_TOKEN", "").strip()
-AROLINK_API_URL                  = os.getenv("AROLINK_API_URL", shorteners.DEFAULT_AROLINK_API_URL).strip()
 AUTO_POST_DAY_INTERVAL_MINUTES   = max(1, int(os.getenv("AUTO_POST_DAY_INTERVAL_MINUTES", "60") or "60"))
 AUTO_POST_NIGHT_INTERVAL_MINUTES = max(1, int(os.getenv("AUTO_POST_NIGHT_INTERVAL_MINUTES", "180") or "180"))
 AUTO_POST_DAY_START_HOUR         = int(os.getenv("AUTO_POST_DAY_START_HOUR", "7") or "7") % 24
@@ -335,78 +332,11 @@ def is_admin(user_id: int) -> bool:
         return False
 
 
-
-_SHORTENER_CLIENT: Optional[shorteners.LinkShortenerClient] = None
-_SHORTEN_LOCKS: dict[str, asyncio.Lock] = {}
-
-
-def get_shortener() -> shorteners.LinkShortenerClient:
-    """Return the singleton AroLinks URL shortener client."""
-    global _SHORTENER_CLIENT
-    if _SHORTENER_CLIENT is None:
-        _SHORTENER_CLIENT = shorteners.LinkShortenerClient(
-            arolink_token=AROLINK_API_TOKEN,
-            arolink_api_url=AROLINK_API_URL,
-        )
-    return _SHORTENER_CLIENT
-
-
-async def get_or_create_arolink(
-    destination_url: str,
-    *,
-    existing_arolink: str = "",
-    queue_id: Optional[int] = None,
-    channel_id: Optional[int] = None,
-) -> str:
-    """
-    Ensure an AroLinks shortened URL exists for `destination_url`.
-    Uses cached DB values when present and generates it on demand,
-    persisting freshly generated links back to `link_queue` and/or `channels`.
-    """
-    ar_url = (existing_arolink or "").strip()
-    if ar_url.startswith("http"):
-        return ar_url
-
-    clean_dest = (destination_url or "").strip()
-    if not clean_dest:
-        return ""
-
-    lock = _SHORTEN_LOCKS.get(clean_dest)
-    if lock is None:
-        lock = asyncio.Lock()
-        _SHORTEN_LOCKS[clean_dest] = lock
-
-    async with lock:
-        # Re-read cached value from DB in case a concurrent caller just saved it
-        if queue_id is not None and not ar_url:
-            q_row = await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, queue_id)
-            if q_row:
-                ar_url = str(row_get(q_row, "arolink_url") or "").strip()
-        if channel_id is not None and not ar_url:
-            c_row = await asyncio.to_thread(db.get_channel, DB_PATH, channel_id)
-            if c_row:
-                ar_url = str(row_get(c_row, "arolink_url") or "").strip()
-
-        if ar_url.startswith("http"):
-            return ar_url
-
-        client = get_shortener()
-        if client.arolink_configured:
-            try:
-                ar_url = await client.shorten_arolink(clean_dest)
-            except Exception as exc:
-                logger.warning("AroLinks shorten error for %s: %s", clean_dest, exc)
-
-        # Persist newly generated shortener URL to DB so subsequent clicks are instant
-        if ar_url.startswith("http"):
-            updates = {"arolink_url": ar_url}
-            if queue_id is not None:
-                await asyncio.to_thread(db.update_queue_link, DB_PATH, queue_id, **updates)
-            if channel_id is not None:
-                await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **updates)
-                invalidate_channel_cache()
-
-        return ar_url
+async def is_user_banned(user_id: int) -> bool:
+    """Return True if a non-admin user is banned from accessing the bot."""
+    if is_admin(user_id):
+        return False
+    return await asyncio.to_thread(db.is_user_banned, DB_PATH, int(user_id))
 
 
 _SPOTLIGHT_EMBLEMS = [
@@ -482,10 +412,9 @@ def build_channel_post_caption(
         f"<blockquote><i>✦ CHANNEL NAME ✦</i>\n"
         f"{emblem} <b><u>{styled_name}</u></b> {emblem}</blockquote>\n"
         f"{extra_block}\n"
-        f"<i>💎 100% Free Access  •  Exclusive Private Collection</i>\n"
-        f"<i>✅ Link Verified &amp; Working Now</i>\n"
-        f"<i>⚡ Only 1 page ad is there — after 1 page, you will get the required link!</i>\n\n"
-        f"👇 <i>Tap the button below to unlock the final channel link:</i>"
+        f"<i>💎 100% Free  •  Private Bot-Users-Only Access</i>\n"
+        f"<i>✅ Verified Active Link  •  No Ads</i>\n\n"
+        f"👇 <i>Tap below to open the private channel link inside the bot:</i>"
     )
 
 
@@ -517,36 +446,43 @@ def build_channel_post_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
-def build_bot_shortener_delivery_card(
+def build_bot_channel_delivery_card(
     channel_name: str,
-    videos: str = "",
-    photos: str = "",
-    arolink_url: str = "",
+    join_url: str = "",
     *,
     channel_number: Optional[int] = None,
+    is_join_request: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """
-    Build the inside-bot unlock card with the same standalone spotlight Channel Name
-    styling, clear 1-page ad notice, and single AroLinks button.
+    Build the private inside-bot delivery card with Spotlight Channel Name,
+    100% Free private access notice, zero plaintext URLs, and anti-leak cues.
+    Intended strictly to be sent with `protect_content=True`.
     """
     num_int = int(channel_number) if channel_number is not None else 0
     num_badge = f" #{num_int}" if num_int > 0 else ""
     emblem = _SPOTLIGHT_EMBLEMS[(max(1, num_int) - 1) % len(_SPOTLIGHT_EMBLEMS)]
     styled_name = html.escape(_stylize_channel_name_spotlight(channel_name))
 
+    access_note = (
+        "<i>🔒 Personal Join-Request Link (15-min expiry • Bot Users Only)</i>\n"
+        if is_join_request
+        else "<i>🔒 Private Protected Link (Bot Users Only)</i>\n"
+    )
+
     text = (
-        f"🔓 <b>CHANNEL{num_badge} READY TO UNLOCK</b> 🚀\n\n"
+        f"🔓 <b>PRIVATE CHANNEL{num_badge} ACCESS</b> 🆓\n\n"
         f"<blockquote><i>✦ CHANNEL NAME ✦</i>\n"
         f"{emblem} <b><u>{styled_name}</u></b> {emblem}</blockquote>\n\n"
-        f"<i>✅ Verified Active Link</i>\n"
-        f"<i>⚡ Only 1 page ad is there — after 1 page, you will get the required link!</i>\n"
+        f"<i>💎 100% Free  •  ✅ Verified Active Link</i>\n"
+        f"{access_note}"
+        f"<i>🛡️ Protected: Cannot be forwarded or copied</i>\n"
         f"──────────────────────────\n"
         f"🏆 <i>Admin - {ADMIN_CONTACT}</i>"
     )
 
     rows: list[list[InlineKeyboardButton]] = []
-    if arolink_url and arolink_url.startswith("http"):
-        rows.append([InlineKeyboardButton("🔗 Get Final Link (1 Page Ad) 🚀", url=arolink_url)])
+    if join_url and join_url.startswith(("http://", "https://")):
+        rows.append([InlineKeyboardButton(f"🔒 Join Private Channel{num_badge} Now 🔓", url=join_url)])
     rows.append([InlineKeyboardButton("🛍️ Browse All Channels", callback_data="back_menu")])
     return text, InlineKeyboardMarkup(rows)
 
@@ -649,8 +585,8 @@ def build_menu_text(
     )
     return (
         "<blockquote><b>🔞 EXCLUSIVE VIP CHANNELS DIRECTORY 🔥</b></blockquote>\n"
-        "<blockquote>✨ Select any channel below to view details &amp; get the final link:\n\n"
-        "⚡ <i>Only 1 page ad is there — after 1 page, you will get the required link!</i>\n"
+        "<blockquote>✨ Select any channel below to open its private link:\n\n"
+        "💎 <i>100% Free • Private Protected Links (Bot Users Only)</i>\n"
         f"{page_line}"
         "──────────────────────────\n"
         f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
@@ -1101,7 +1037,7 @@ async def send_mandatory_channels_prompt(
     markup = InlineKeyboardMarkup(keyboard_buttons)
 
     # 1. Direct CallbackQuery
-    if hasattr(target, "edit_message_text"):
+    if hasattr(target, "edit_message_text") and getattr(getattr(target, "message", None), "has_protected_content", False):
         try:
             await target.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
             return
@@ -1109,32 +1045,36 @@ async def send_mandatory_channels_prompt(
             pass
 
     # 2. Update object with callback_query
-    if hasattr(target, "callback_query") and target.callback_query:
+    if hasattr(target, "callback_query") and target.callback_query and getattr(getattr(target.callback_query, "message", None), "has_protected_content", False):
         try:
             await target.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
             return
         except Exception:
             pass
 
-    # 3. Message object
-    if hasattr(target, "reply_text"):
-        try:
-            await target.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-            return
-        except Exception:
-            pass
+    # 3. Private DM Message object (prefer sending to user ID with protect_content=True)
+    user_id = None
+    if hasattr(target, "from_user") and target.from_user:
+        user_id = target.from_user.id
+    elif hasattr(target, "effective_user") and target.effective_user:
+        user_id = target.effective_user.id
 
-    # 4. Fallback using effective chat
-    chat_id = None
-    if hasattr(target, "effective_chat") and target.effective_chat:
-        chat_id = target.effective_chat.id
-    elif hasattr(target, "from_user") and target.from_user:
-        chat_id = target.from_user.id
-    elif hasattr(target, "chat_id") and target.chat_id:
-        chat_id = target.chat_id
+    chat_id = user_id
+    if not chat_id:
+        if hasattr(target, "effective_chat") and target.effective_chat:
+            chat_id = target.effective_chat.id
+        elif hasattr(target, "chat_id") and target.chat_id:
+            chat_id = target.chat_id
 
     if chat_id:
-        await ctx.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        await ctx.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+            protect_content=True,
+            disable_web_page_preview=True,
+        )
 
 
 async def cb_check_subscription(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1144,6 +1084,10 @@ async def cb_check_subscription(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
     user_id = query.from_user.id
     data = query.data
     resume_action = data.split(":", 1)[1] if ":" in data else "menu"
+
+    if await is_user_banned(user_id):
+        await query.answer("🚫 Access denied. You are restricted from using this bot.", show_alert=True)
+        return
 
     unjoined = await get_unjoined_mandatory_channels(ctx.bot, user_id, bypass_cache=True)
     if unjoined:
@@ -1219,16 +1163,29 @@ async def cmd_mandatory(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 # COMMON
 # ──────────────────────────────────────────────────────────────────────────────
 
-async def send_protected_channel_link(bot, user_id: int, channel: db.sqlite3.Row) -> None:
+async def _resolve_private_join_url(
+    bot: Bot,
+    user_id: int,
+    channel_name: str,
+    fallback_link: str,
+    *,
+    channel_id: Optional[int] = None,
+    chat_id: Optional[str] = None,
+) -> tuple[str, bool]:
     """
-    Delivers the private channel access link to the buyer with anti-leak protection:
-    1. Generates a Join-Request invite link (creates_join_request=True) if chat_id is available
-    2. Sends message with protect_content=True (disables forwarding, copying text, screenshots)
-    3. Unauthorized users attempting to use or share the link are declined by handle_chat_join_request
+    Resolve the private join URL for an authorized bot user:
+    - Records free user access in `user_channel_access`.
+    - When `chat_id` is configured on the channel (and bot is admin), creates a
+      personal 15-minute expiring Join-Request invite link (`creates_join_request=True`)
+      so non-bot users cannot use it even if leaked.
+    - Otherwise returns the private stored link.
     """
-    chat_id = row_get(channel, "chat_id")
-    join_url = channel["link"]
-    is_join_req = False
+    clean_link = (fallback_link or "").strip()
+    if channel_id is not None:
+        try:
+            await asyncio.to_thread(db.grant_free_access, DB_PATH, int(user_id), int(channel_id))
+        except Exception as exc:
+            logger.debug("Could not record free access for user %d channel %s: %s", user_id, channel_id, exc)
 
     if chat_id:
         try:
@@ -1238,51 +1195,51 @@ async def send_protected_channel_link(bot, user_id: int, channel: db.sqlite3.Row
                 target_chat_id = chat_id
             invite = await bot.create_chat_invite_link(
                 chat_id=target_chat_id,
-                name=f"Buyer_{user_id}_{int(time.time())}",
+                name=f"BotUser_{user_id}_{int(time.time())}",
                 creates_join_request=True,
                 expire_date=int(time.time()) + 900,
             )
-            join_url = invite.invite_link
-            is_join_req = True
-            logger.info("Generated join-request invite link for user %d in chat %s", user_id, chat_id)
+            logger.info("Generated private join-request link for bot user %d in chat %s", user_id, chat_id)
+            return invite.invite_link, True
         except Exception as exc:
-            logger.warning("Could not create join-request link for chat %s: %s (falling back to static link)", chat_id, exc)
+            logger.warning("Could not create join-request link for chat %s: %s (falling back to stored link)", chat_id, exc)
 
-    action_text = (
-        "👇 <b>Tap the button below to join — your account is pre-approved!</b>\n"
-        "✨ <i>You will be admitted immediately upon clicking!</i>"
-        if is_join_req else
-        "👇 <b>Tap the button below to join your VIP channel immediately:</b>"
+    return clean_link, False
+
+
+async def send_protected_channel_link(bot: Bot, user_id: int, channel: db.sqlite3.Row) -> None:
+    """
+    Deliver a free private channel link directly to `user_id` with `protect_content=True`
+    (not forwardable, text not copiable, preview disabled, bot-users only).
+    """
+    ch_id = int(channel["id"])
+    ch_no = get_channel_no(channel)
+    join_url, is_join_req = await _resolve_private_join_url(
+        bot,
+        user_id,
+        channel["name"] or f"VIP Channel #{ch_no}",
+        channel["link"] or "",
+        channel_id=ch_id,
+        chat_id=row_get(channel, "chat_id"),
     )
-
-    text = (
-        f"<blockquote><b>🎉 ACCESS UNLOCKED • VIP CHANNEL LINK 🎉</b></blockquote>\n"
-        f"<blockquote>📛 <b>Channel Name:</b> <b>{html.escape(channel['name'] or 'VIP Channel')}</b>\n"
-        f"<b>👤 Member ID:</b> <code>{user_id}</code>\n"
-        f"<b>⚡ Status:</b> <b>Active &amp; Verified ✅</b></blockquote>\n"
-        f"<blockquote><b>📌 IMPORTANT INSTRUCTIONS:</b>\n"
-        f"1️⃣ <b>Click '🚀 Join VIP Channel Now' below immediately</b>\n"
-        f"2️⃣ Do not forward or share this link with anyone\n"
-        f"──────────────────────────\n"
-        f"🏆 Admin - {ADMIN_CONTACT}</blockquote>\n\n"
-        f"{action_text}"
+    text, keyboard = build_bot_channel_delivery_card(
+        channel_name=channel["name"] or f"VIP Channel #{ch_no}",
+        join_url=join_url,
+        channel_number=ch_no,
+        is_join_request=is_join_req,
     )
-
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🚀 Join VIP Channel Now 🔓", url=join_url)]
-    ])
-
     await bot.send_message(
         chat_id=user_id,
         text=text,
         parse_mode=ParseMode.HTML,
         protect_content=True,
+        disable_web_page_preview=True,
         reply_markup=keyboard,
     )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# IST DAY/NIGHT BATCH LINK QUEUE AUTO-POSTER (AroLinks Only)
+# IST DAY/NIGHT BATCH LINK QUEUE AUTO-POSTER (Free Private Bot-Only Delivery)
 # ──────────────────────────────────────────────────────────────────────────────
 
 _QUEUE_POST_LOCK = asyncio.Lock()
@@ -1392,12 +1349,10 @@ async def publish_queued_link(
 ) -> tuple[bool, str, Optional[dict]]:
     """
     Process and publish one numbered link from `link_queue` to the Main Channel:
-      1. Opens/inspects the channel automatically (t.me/s/ + Telethon MTProto for private invites)
-         to copy Channel Name, Videos count, and Photos count.
-      2. Generates an AroLinks shortened URL for the final channel link (1-page ad).
-      3. Syncs the channel record into `channels` so /menu and the 10-minute monitor stay updated.
-      4. Posts to Main Channel with spotlight Channel Name and 1 'Get Channel Link'
-         button opening the bot (?start=q_<id>) where users get the AroLinks button.
+      1. Inspects the channel automatically to verify it is active and extract Channel Name.
+      2. Syncs the canonical `channels` record (`price_inr = 0.0`) so /menu & monitor stay updated.
+      3. Posts to Main Channel with spotlight Channel Name and deep-link buttons opening the bot
+         (?start=c_<channel_id>) where verified bot users receive the private protected link.
 
     Returns (ok, status_message, info_dict_or_None).
     """
@@ -1465,22 +1420,7 @@ async def publish_queued_link(
         subs_str = str(details.get("subscribers") or row_get(row, "subscribers") or "").strip()
         media_summary = details.get("media_counts") or inspector.format_media_counts_summary(photos_str, videos_str)
 
-        # 2. Generate AroLinks shortened link for the final channel link
-        ar_url = await get_or_create_arolink(
-            clean_link,
-            existing_arolink=str(row_get(row, "arolink_url") or (row_get(existing_ch, "arolink_url") if existing_ch else "") or ""),
-            queue_id=qid,
-        )
-        if not ar_url:
-            sh = get_shortener()
-            if not sh.arolink_configured:
-                err_msg = "AROLINK_API_TOKEN is missing in .env."
-            else:
-                err_msg = "AroLinks API failed to shorten this link."
-            logger.error("[QUEUE POSTER] #%d %s (%s)", qid, err_msg, clean_link)
-            return False, err_msg, None
-
-        # 3. Ensure a canonical `channels` row exists & obtain the ONE shared `channel_no` (#1, #2, ...)
+        # 2. Ensure a canonical `channels` row exists & obtain the ONE shared `channel_no` (#1, #2, ...)
         #    Note: Newly created rows start with `is_active=0` until the Telegram send succeeds so a
         #    failed send never leaks an unposted channel into /menu or wastes a channel # tag on retry.
         admin_owner = int(row_get(row, "added_by") or (ADMIN_IDS[0] if ADMIN_IDS else 0))
@@ -1491,8 +1431,6 @@ async def publish_queued_link(
             ch_updates: dict = {"name": ch_name, "link": clean_link, "price_inr": 0.0}
             if media_summary:
                 ch_updates["media_counts"] = media_summary
-            if ar_url:
-                ch_updates["arolink_url"] = ar_url
             await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **ch_updates)
         else:
             channel_id = await asyncio.to_thread(
@@ -1501,22 +1439,19 @@ async def publish_queued_link(
                 ch_name,
                 clean_link,
                 0.0,
-                "🌟 Exclusive VIP Channel • Only 1 page ad to get the final link (AroLinks)",
+                "🌟 Exclusive VIP Channel • 100% Free Private Protected Access (Bot Users Only)",
                 admin_owner,
                 None,
                 media_summary or None,
             )
             ch_no = await asyncio.to_thread(db.ensure_channel_number, DB_PATH, channel_id)
-            ch_updates = {"is_active": 0}
-            if ar_url:
-                ch_updates["arolink_url"] = ar_url
-            await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, **ch_updates)
+            await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, is_active=0)
 
         if re.match(r"^(?:VIP\s*)?Channel\s*#?\d+$", ch_name, re.IGNORECASE):
             ch_name = f"VIP Channel #{ch_no}"
             await asyncio.to_thread(db.update_channel, DB_PATH, channel_id, name=ch_name)
 
-        # 4. Build attractive Main Channel post using the canonical `#ch_no` & deep link `?start=c_<channel_id>`
+        # 3. Build attractive Main Channel post using the canonical `#ch_no` & deep link `?start=c_<channel_id>`
         post_text = build_channel_post_caption(ch_name, videos_str, photos_str, channel_number=ch_no)
         deep_link = f"https://t.me/{BOT_USERNAME}?start=c_{channel_id}"
         post_markup = build_channel_post_keyboard(deep_link, channel_number=ch_no)
@@ -1552,7 +1487,6 @@ async def publish_queued_link(
             videos_count=videos_str,
             photos_count=photos_str,
             subscribers=subs_str,
-            arolink_url=ar_url,
             status="posted",
             target_channel=str(default_main),
             channel_msg_id=sent_msg.message_id,
@@ -1588,15 +1522,14 @@ async def publish_queued_link(
             "channel_name": ch_name,
             "videos": videos_str,
             "photos": photos_str,
-            "arolink_url": ar_url,
             "target": str(default_main),
             "msg_id": sent_msg.message_id,
             "source": details.get("source", ""),
         }
         logger.info(
-            "[QUEUE POSTER] Posted Channel #%d (Q#%d, id=%d) '%s' to %s (Msg #%d) | AroLink=%s",
+            "[QUEUE POSTER] Posted Channel #%d (Q#%d, id=%d) '%s' to %s (Msg #%d) | Mode=Free-Private",
             ch_no, qid, channel_id, ch_name,
-            default_main, sent_msg.message_id, bool(ar_url),
+            default_main, sent_msg.message_id,
         )
         return True, f"Posted Channel #{ch_no} to {default_main} (Msg #{sent_msg.message_id})", info
 
@@ -4182,7 +4115,7 @@ async def cb_link_chatid(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def handle_my_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Auto-detect when bot is added to a channel as admin and save chat_id."""
+    """Auto-detect when bot is added as admin to a matching channel and save chat_id."""
     chat = update.effective_chat
     my_member = update.my_chat_member
     if not chat or not my_member:
@@ -4190,48 +4123,62 @@ async def handle_my_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
     if chat.type in ("channel", "supergroup"):
         new_status = my_member.new_chat_member.status
         if new_status in (ChatMemberStatus.ADMINISTRATOR, "administrator"):
+            default_main = db.get_setting(DB_PATH, "main_channel_id") or MAIN_CHANNEL_ID
+            if (default_main and str(chat.id) == str(default_main).strip()) or chat.id in MANDATORY_CHANNELS:
+                return
             logger.info("Bot added as admin to channel: %s (ID: %d)", chat.title, chat.id)
             channels = db.get_all_channels(DB_PATH)
             for ch in channels:
-                if (ch["name"] or "").strip().lower() == (chat.title or "").strip().lower() or not row_get(ch, "chat_id"):
+                if (ch["name"] or "").strip().lower() == (chat.title or "").strip().lower() and not row_get(ch, "chat_id"):
                     db.update_channel(DB_PATH, ch["id"], chat_id=str(chat.id))
+                    invalidate_channel_cache()
                     logger.info("Auto-assigned chat_id %d to channel %s (#%d)", chat.id, ch["name"], ch["id"])
                     break
 
 
-async def _deliver_channel_shortener_links(
+async def _deliver_private_channel_link(
     update: Update,
     ctx: ContextTypes.DEFAULT_TYPE,
     *,
     channel_name: str,
     link: str,
-    videos: str = "",
-    photos: str = "",
-    existing_arolink: str = "",
     queue_id: Optional[int] = None,
     channel_id: Optional[int] = None,
     channel_number: Optional[int] = None,
+    chat_id: Optional[str] = None,
     edit_query=None,
 ) -> None:
     """
-    Show the user a clean card with spotlight Channel Name, 1-page ad notice,
-    and the AroLinks button to get the final channel link.
+    Deliver a 100% free private channel link EXCLUSIVELY in private DM with the bot,
+    with `protect_content=True` (non-forwardable, non-copiable) and no plaintext URL.
     """
-    ar_url = await get_or_create_arolink(
-        link,
-        existing_arolink=existing_arolink,
-        queue_id=queue_id,
-        channel_id=channel_id,
-    )
-    if not ar_url:
-        err_txt = "⚠️ Temporary link-shortener delay. Please tap the button again in a moment."
+    user = update.effective_user
+    if not user:
+        return
+    uid = int(user.id)
+
+    if await is_user_banned(uid):
+        deny_txt = "🚫 Access denied. You are restricted from using this bot."
         if edit_query is not None:
             try:
-                await edit_query.edit_message_text(err_txt, parse_mode=ParseMode.HTML)
+                await edit_query.answer(deny_txt, show_alert=True)
                 return
             except Exception:
                 pass
-        await reply_or_send_text(update, ctx, err_txt)
+        await reply_or_send_text(update, ctx, deny_txt, protect_content=True)
+        return
+
+    # Never expose private channel links in group/channel chats — redirect to private DM
+    eff_chat = update.effective_chat
+    if eff_chat and eff_chat.type != "private":
+        deep = f"https://t.me/{BOT_USERNAME}?start=c_{channel_id}" if channel_id else f"https://t.me/{BOT_USERNAME}"
+        await reply_or_send_text(
+            update,
+            ctx,
+            "🔒 Private channel links can only be opened inside direct messages with this bot.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔓 Open Private Bot Chat", url=deep)]]),
+            protect_content=True,
+        )
         return
 
     resolved_no = channel_number
@@ -4239,28 +4186,57 @@ async def _deliver_channel_shortener_links(
         ch_row = await db_get_channel(int(channel_id))
         if ch_row:
             resolved_no = get_channel_no(ch_row)
+            if not chat_id:
+                chat_id = row_get(ch_row, "chat_id")
     if resolved_no is None:
         resolved_no = channel_id if channel_id is not None else queue_id
 
-    text, markup = build_bot_shortener_delivery_card(
-        channel_name=channel_name,
-        videos=videos,
-        photos=photos,
-        arolink_url=ar_url,
-        channel_number=resolved_no,
+    join_url, is_join_req = await _resolve_private_join_url(
+        ctx.bot,
+        uid,
+        channel_name,
+        link,
+        channel_id=channel_id,
+        chat_id=chat_id,
     )
-    if edit_query is not None:
+    if not join_url or not join_url.startswith(("http://", "https://")):
+        err_txt = "❌ Channel link is currently unavailable. Please try another channel from /menu."
+        if edit_query is not None:
+            try:
+                await edit_query.message.delete()
+            except Exception:
+                pass
+        await ctx.bot.send_message(
+            chat_id=uid,
+            text=err_txt,
+            parse_mode=ParseMode.HTML,
+            protect_content=True,
+        )
+        return
+
+    text, markup = build_bot_channel_delivery_card(
+        channel_name=channel_name,
+        join_url=join_url,
+        channel_number=resolved_no,
+        is_join_request=is_join_req,
+    )
+
+    # Delete previous /menu message (if navigated inline) and send a FRESH protected message
+    # because editMessageText cannot upgrade an unprotected message to protect_content=True.
+    if edit_query is not None and getattr(edit_query, "message", None):
         try:
-            await edit_query.edit_message_text(
-                text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=markup,
-                disable_web_page_preview=True,
-            )
-            return
+            await edit_query.message.delete()
         except Exception:
             pass
-    await reply_or_send_text(update, ctx, text, reply_markup=markup)
+
+    await ctx.bot.send_message(
+        chat_id=uid,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=markup,
+        protect_content=True,
+        disable_web_page_preview=True,
+    )
 
 
 async def handle_start_queue_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, queue_id: int) -> None:
@@ -4268,7 +4244,9 @@ async def handle_start_queue_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE
     q_row = await db_get_queue_link(queue_id)
     if not q_row:
         await reply_or_send_text(
-            update, ctx, "❌ This channel link is no longer available. Use /menu to browse all channels."
+            update, ctx,
+            "❌ This channel link is no longer available. Use /menu to browse all channels.",
+            protect_content=True,
         )
         return
 
@@ -4280,26 +4258,30 @@ async def handle_start_queue_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE
         if ch_row:
             ch_id = int(ch_row["id"])
 
+    if ch_row and not row_get(ch_row, "is_active", 1):
+        await reply_or_send_text(
+            update, ctx,
+            "❌ This channel is currently unavailable. Use /menu to browse active channels.",
+            protect_content=True,
+        )
+        return
+
     ch_no = (
         get_channel_no(ch_row)
         if ch_row
         else (int(row_get(q_row, "channel_no")) if row_get(q_row, "channel_no") is not None else queue_id)
     )
     ch_name = row_get(q_row, "channel_name") or (row_get(ch_row, "name") if ch_row else "") or f"VIP Channel #{ch_no}"
-    videos = row_get(q_row, "videos_count") or ""
-    photos = row_get(q_row, "photos_count") or ""
 
-    await _deliver_channel_shortener_links(
+    await _deliver_private_channel_link(
         update,
         ctx,
         channel_name=ch_name,
         link=q_row["link"],
-        videos=videos,
-        photos=photos,
-        existing_arolink=row_get(q_row, "arolink_url") or (row_get(ch_row, "arolink_url") if ch_row else "") or "",
         queue_id=queue_id,
         channel_id=ch_id,
         channel_number=ch_no,
+        chat_id=row_get(ch_row, "chat_id") if ch_row else None,
     )
 
 
@@ -4307,26 +4289,27 @@ async def handle_start_buy_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, 
     """Handle user opening bot via deep-link button from a channel post (?start=buy_<post_id>)."""
     post = await db_get_post(post_id)
     if not post:
-        await reply_or_send_text(update, ctx, "❌ This post is no longer available. Use /menu to see all channels.")
+        await reply_or_send_text(
+            update, ctx,
+            "❌ This post is no longer available. Use /menu to see all channels.",
+            protect_content=True,
+        )
         return
 
     channel_id = post["channel_id"]
     channel = await db_get_channel(channel_id)
     if not channel or not row_get(channel, "is_active", 1):
-        await reply_or_send_text(update, ctx, "❌ This channel is currently unavailable.")
+        await reply_or_send_text(update, ctx, "❌ This channel is currently unavailable.", protect_content=True)
         return
 
-    photos, videos = inspector.parse_counts_from_media_text(row_get(channel, "media_counts") or "")
-    await _deliver_channel_shortener_links(
+    await _deliver_private_channel_link(
         update,
         ctx,
         channel_name=channel["name"],
         link=channel["link"],
-        videos=videos,
-        photos=photos,
-        existing_arolink=row_get(channel, "arolink_url") or "",
         channel_id=channel_id,
         channel_number=get_channel_no(channel),
+        chat_id=row_get(channel, "chat_id"),
     )
 
 
@@ -4334,25 +4317,30 @@ async def handle_start_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYP
     """Handle direct channel deep link (?start=c_<channel_id>)."""
     channel = await db_get_channel(channel_id)
     if not channel or not row_get(channel, "is_active", 1):
-        await reply_or_send_text(update, ctx, "❌ This channel is currently unavailable.")
+        await reply_or_send_text(update, ctx, "❌ This channel is currently unavailable.", protect_content=True)
         return
 
-    photos, videos = inspector.parse_counts_from_media_text(row_get(channel, "media_counts") or "")
-    await _deliver_channel_shortener_links(
+    await _deliver_private_channel_link(
         update,
         ctx,
         channel_name=channel["name"],
         link=channel["link"],
-        videos=videos,
-        photos=photos,
-        existing_arolink=row_get(channel, "arolink_url") or "",
         channel_id=channel_id,
         channel_number=get_channel_no(channel),
+        chat_id=row_get(channel, "chat_id"),
     )
 
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
+    if not user:
+        return
+    if await is_user_banned(user.id):
+        await reply_or_send_text(
+            update, ctx, "🚫 Access denied. You are restricted from using this bot.", protect_content=True
+        )
+        return
+
     # Mandatory channel check (upsert_user handled by track_user_action_fast)
     unjoined = await get_unjoined_mandatory_channels(ctx.bot, user.id)
     if unjoined:
@@ -4384,12 +4372,12 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     welcome = (
         f"<blockquote><b>🌟 Welcome, {html.escape(user.first_name or 'Friend')}! 🌟</b></blockquote>\n"
-        f"<blockquote><b>💎 VIP CHANNEL ACCESS PORTAL 💎</b>\n"
-        f"🚀 <i>Get instant access to exclusive Telegram channels — 100% Free!</i></blockquote>\n"
+        f"<blockquote><b>💎 PRIVATE VIP CHANNELS PORTAL 💎</b>\n"
+        f"🚀 <i>Instant 100% Free access to private Telegram channels — Bot Users Only!</i></blockquote>\n"
         f"<blockquote><b>📖 HOW IT WORKS (3 SIMPLE STEPS):</b>\n"
-        f"1️⃣ <b>Browse Channels:</b> Type /menu or tap 'Get Channel Link' on any Main Channel post.\n"
-        f"2️⃣ <b>Open the Link:</b> Tap the <b>Get Final Link (1 Page Ad)</b> button (AroLinks).\n"
-        f"3️⃣ <b>Join Instantly:</b> Only 1 page ad is there — after 1 page, you will get the required link!</blockquote>\n"
+        f"1️⃣ <b>Browse Channels:</b> Type /menu or tap <b>'Get Channel Link'</b> on any Main Channel post.\n"
+        f"2️⃣ <b>Open Private Access:</b> Tap the protected join button sent to you inside this bot.\n"
+        f"3️⃣ <b>Join Directly:</b> 100% Free &amp; Ad-Free (links are protected and cannot be forwarded/copied).</blockquote>\n"
         f"<blockquote><b>📌 QUICK SHORTCUTS:</b>\n"
         f"🛍️ /menu — Browse all active channels\n"
         f"ℹ️ /help — How to unlock links &amp; FAQ guide\n"
@@ -4400,11 +4388,31 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         [InlineKeyboardButton("🛍️ Browse VIP Channels", callback_data="back_menu")],
         [InlineKeyboardButton("📖 User Guide & FAQ", callback_data="guide_help")],
     ])
-    await reply_or_send_text(update, ctx, welcome, reply_markup=welcome_kb)
+    await reply_or_send_text(update, ctx, welcome, reply_markup=welcome_kb, protect_content=True)
 
 
 async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
+    if not user:
+        return
+    if await is_user_banned(user.id):
+        await reply_or_send_text(
+            update, ctx, "🚫 Access denied. You are restricted from using this bot.", protect_content=True
+        )
+        return
+
+    if update.effective_chat and update.effective_chat.type != "private":
+        await reply_or_send_text(
+            update,
+            ctx,
+            "🔒 Open this bot in private chat to browse and access protected channel links:",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🛍️ Open Private Channels Menu", url=f"https://t.me/{BOT_USERNAME}?start=menu")
+            ]]),
+            protect_content=True,
+        )
+        return
+
     unjoined = await get_unjoined_mandatory_channels(ctx.bot, user.id)
     if unjoined:
         await send_mandatory_channels_prompt(update, ctx, unjoined, "menu")
@@ -4412,7 +4420,9 @@ async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     channels = get_active_channels_cached()
     if not channels:
-        await reply_or_send_text(update, ctx, "😔 No channels available right now. Check back soon!")
+        await reply_or_send_text(
+            update, ctx, "😔 No channels available right now. Check back soon!", protect_content=True
+        )
         return
 
     sort_by = "num_asc"
@@ -4424,11 +4434,12 @@ async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         update, ctx,
         text,
         reply_markup=channel_list_keyboard(channels, "view", sort_by=sort_by, page=0),
+        protect_content=True,
     )
 
 
 async def cmd_mypurchases(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Redirect legacy /mypurchases command to /menu since all channels are unlocked via AroLinks."""
+    """Redirect legacy /mypurchases command to /menu since all channels are free & private."""
     await cmd_menu(update, ctx)
 
 
@@ -4445,14 +4456,14 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     guide = (
         "<blockquote><b>📖 BOT INSTRUCTIONS &amp; USER GUIDE 📖</b></blockquote>\n"
-        "<blockquote>Welcome to the automated <b>Channel Link Provider</b>! Here is your complete guide:\n\n"
-        "🔗 <b>HOW TO GET ANY CHANNEL LINK:</b>\n"
-        "1️⃣ <b>Browse:</b> Open /menu or tap <b>'Get Channel Link'</b> on any channel post.\n"
-        "2️⃣ <b>Open AroLinks:</b> Tap the <b>Get Final Link (1 Page Ad)</b> button.\n"
-        "3️⃣ <b>Unlock:</b> Only 1 page ad is there — after 1 page, you will get the required channel link!</blockquote>\n"
+        "<blockquote>Welcome to the <b>Free Private Channel Link Provider</b>! Here is your guide:\n\n"
+        "🔗 <b>HOW TO JOIN ANY CHANNEL (100% FREE):</b>\n"
+        "1️⃣ <b>Browse:</b> Open /menu or tap <b>'Get Channel Link'</b> on any Main Channel post.\n"
+        "2️⃣ <b>Verify Once:</b> Join Sponsor Channels if prompted (Bot Users Only).\n"
+        "3️⃣ <b>Join Directly:</b> Tap <b>'🔒 Join Private Channel Now 🔓'</b> — 100% Free, Ad-Free &amp; Protected!</blockquote>\n"
         "<blockquote>📌 <b>AVAILABLE USER COMMANDS:</b>\n"
         "• /start — Welcome portal &amp; quick actions\n"
-        "• /menu — Browse all active channels\n"
+        "• /menu — Browse all active private channels\n"
         "• /help — Show this instructions guide\n"
         "──────────────────────────\n"
         f"🏆 Admin - {ADMIN_CONTACT}</blockquote>"
@@ -4592,10 +4603,10 @@ async def cmd_add_links(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         "📥 <b>Add Channel Links to Auto-Post Queue</b>\n\n"
         "Send your <b>batch of Telegram channel links in one shot</b> (one per line or separated by spaces).\n\n"
         "✅ Each link will be saved one by one in the database with sequential numbering (<b>#1, #2, #3…</b>).\n"
-        f"⏱️ The bot automatically extracts the <b>Channel Name</b>, "
-        f"shortens it with <b>AroLinks</b> (1-page ad), and auto-posts "
+        f"⏱️ The bot automatically extracts the <b>Channel Name</b> and auto-posts <b>100% Free</b> private channels "
         f"(Day: every <b>{format_short_interval(get_auto_post_day_interval_minutes())}</b> • "
-        f"Night: every <b>{format_short_interval(get_auto_post_night_interval_minutes())}</b> IST)!\n\n"
+        f"Night: every <b>{format_short_interval(get_auto_post_night_interval_minutes())}</b> IST) — "
+        f"delivered privately inside the bot (not forwardable/copiable)!\n\n"
         f"📊 Currently pending in queue: <b>{counts['pending']}</b>\n"
         "Type /cancel anytime to abort.",
         parse_mode=ParseMode.HTML,
@@ -4644,9 +4655,6 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
             mins, secs = divmod(rem, 60)
             next_run_str = f"in {mins}m {secs}s"
 
-    shortener = get_shortener()
-    ar_ok = "✅" if shortener.arolink_configured else "❌"
-
     next_tag = db.preview_next_channel_no(DB_PATH)
     lines = [
         "<blockquote><b>📋 Batch Link Queue &amp; Auto-Poster</b></blockquote>",
@@ -4654,7 +4662,7 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
         f"⏳ <b>Pending:</b> <b>{counts['pending']}</b> | ✅ <b>Posted:</b> <b>{counts['posted']}</b> | 🏷️ <b>Next Channel Tag:</b> <b>#{next_tag}</b>\n"
         f"⏱️ <b>Auto-Post:</b> {'🟢 ON' if enabled else '⏸️ PAUSED'} • {period_icon} <b>{period_lbl} ({ist_now.strftime('%H:%M IST')})</b>: every <b>{format_interval_label(interval_min)}</b> • Next: <b>{next_run_str}</b>\n"
         f"🗓️ {format_schedule_summary()}\n"
-        f"🔗 <b>Shortener:</b> AroLinks {ar_ok} (1-page ad)</blockquote>",
+        f"🔒 <b>Delivery:</b> 100% Free • Private Protected (Bot Users Only)</blockquote>",
     ]
 
     if pending:
@@ -4713,8 +4721,7 @@ async def cmd_postnow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
     status_msg = await update.message.reply_text(
-        "⏳ Extracting <b>Channel Name</b>, generating <b>AroLinks</b> (1-page ad), "
-        "and posting to Main Channel…",
+        "⏳ Extracting <b>Channel Name</b> and publishing to Main Channel (Free Private Bot-Only Delivery)…",
         parse_mode=ParseMode.HTML,
     )
     ok, msg_info, info = await publish_queued_link(ctx.bot, queue_id=target_qid)
@@ -4723,7 +4730,7 @@ async def cmd_postnow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await status_msg.edit_text(
             f"🎉 <b>Posted Channel #{ch_no} Successfully!</b> (Queue Q#{info['queue_id']})\n\n"
             f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
-            f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>\n"
+            f"🔒 <b>Access:</b> 100% Free • Private Protected Link (Bot Users Only)\n"
             f"📢 <b>Main Channel:</b> <code>{html.escape(info['target'])}</code> (Msg <code>#{info['msg_id']}</code>)",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
@@ -4862,7 +4869,7 @@ async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
                 text=(
                     f"🎉 <b>Posted Channel #{ch_no}!</b> (Queue Q#{info['queue_id']})\n"
                     f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
-                    f"🔗 <b>AroLinks:</b> <code>{html.escape(info['arolink_url'] or 'N/A')}</code>"
+                    f"🔒 <b>Access:</b> 100% Free • Private Protected Link (Bot Users Only)"
                 ),
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
@@ -4907,36 +4914,46 @@ async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# CHANNEL VIEW / SHORTENER LINK DELIVERY (inline buttons)
+# CHANNEL VIEW / FREE PRIVATE PROTECTED LINK DELIVERY
 # ──────────────────────────────────────────────────────────────────────────────
 
 async def cb_view_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    user_id = query.from_user.id
+    if await is_user_banned(user_id):
+        await query.answer("🚫 Access denied. You are restricted from using this bot.", show_alert=True)
+        return
+
     channel_id = int(query.data.split(":")[1])
     channel, unjoined = await asyncio.gather(
         db_get_channel(channel_id),
-        get_unjoined_mandatory_channels(ctx.bot, query.from_user.id),
+        get_unjoined_mandatory_channels(ctx.bot, user_id),
     )
     if not channel or not row_get(channel, "is_active", 1):
-        await query.edit_message_text("❌ Channel not found or no longer available.")
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        await ctx.bot.send_message(
+            chat_id=user_id,
+            text="❌ Channel not found or no longer available.",
+            protect_content=True,
+        )
         return
 
     if unjoined:
         await send_mandatory_channels_prompt(query, ctx, unjoined, f"c_{channel_id}")
         return
 
-    photos, videos = inspector.parse_counts_from_media_text(row_get(channel, "media_counts") or "")
-    await _deliver_channel_shortener_links(
+    await _deliver_private_channel_link(
         update,
         ctx,
         channel_name=channel["name"],
         link=channel["link"],
-        videos=videos,
-        photos=photos,
-        existing_arolink=row_get(channel, "arolink_url") or "",
         channel_id=channel_id,
         channel_number=get_channel_no(channel),
+        chat_id=row_get(channel, "chat_id"),
         edit_query=query,
     )
 
@@ -4952,8 +4969,12 @@ async def cb_buy_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
 async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    user_id = query.from_user.id
+    if await is_user_banned(user_id):
+        await query.answer("🚫 Access denied. You are restricted from using this bot.", show_alert=True)
+        return
 
-    unjoined = await get_unjoined_mandatory_channels(ctx.bot, query.from_user.id)
+    unjoined = await get_unjoined_mandatory_channels(ctx.bot, user_id)
     if unjoined:
         return await send_mandatory_channels_prompt(query, ctx, unjoined, "menu")
 
@@ -4971,7 +4992,7 @@ async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         text = "😔 No channels available right now."
         markup = None
 
-    if query.message and query.message.text:
+    if query.message and query.message.text and getattr(query.message, "has_protected_content", False):
         try:
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
             return
@@ -4983,12 +5004,22 @@ async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             await query.message.delete()
     except Exception:
         pass
-    await reply_or_send_text(update, ctx, text, reply_markup=markup)
+    await ctx.bot.send_message(
+        chat_id=user_id,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=markup,
+        protect_content=True,
+        disable_web_page_preview=True,
+    )
 
 
 async def cb_menu_sort(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle sorting the /menu channel list (Order #1 -> Latest vs Latest First)."""
     query = update.callback_query
+    if await is_user_banned(query.from_user.id):
+        await query.answer("🚫 Access denied.", show_alert=True)
+        return
     sort_mode = query.data.split(":", 1)[1] if ":" in query.data else "num_asc"
     if ctx.user_data is not None:
         ctx.user_data["menu_sort"] = sort_mode
@@ -5005,18 +5036,32 @@ async def cb_menu_sort(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
     text = build_menu_text(len(channels), page=0)
     markup = channel_list_keyboard(channels, "view", sort_by=sort_mode, page=0)
-    try:
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-    except Exception:
+    if getattr(query.message, "has_protected_content", False):
         try:
-            await query.edit_message_reply_markup(reply_markup=markup)
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
         except Exception:
             pass
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+    await ctx.bot.send_message(
+        chat_id=query.from_user.id,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=markup,
+        protect_content=True,
+        disable_web_page_preview=True,
+    )
 
 
 async def cb_menu_page(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle Prev/Next pagination on the /menu channel directory."""
     query = update.callback_query
+    if await is_user_banned(query.from_user.id):
+        await query.answer("🚫 Access denied.", show_alert=True)
+        return
     try:
         page = max(0, int(query.data.split(":", 1)[1]))
     except (IndexError, ValueError):
@@ -5036,13 +5081,24 @@ async def cb_menu_page(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await query.answer(f"📄 Page {page + 1}/{total_pages}")
     text = build_menu_text(len(channels), page=page)
     markup = channel_list_keyboard(channels, "view", sort_by=sort_by, page=page)
-    try:
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-    except Exception:
+    if getattr(query.message, "has_protected_content", False):
         try:
-            await query.edit_message_reply_markup(reply_markup=markup)
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
         except Exception:
             pass
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+    await ctx.bot.send_message(
+        chat_id=query.from_user.id,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=markup,
+        protect_content=True,
+        disable_web_page_preview=True,
+    )
 
 
 async def cb_menu_noop(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5109,7 +5165,7 @@ async def ac_get_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     name = ctx.user_data.get("ac_name", "this channel")
     ctx.user_data["ac_desc"] = (
         f"🌟 Exclusive VIP Access to <b>{name}</b>!\n"
-        f"🔗 Get final channel link via AroLinks (only 1 page ad)"
+        f"🔒 100% Free • Private Protected Link (Bot Users Only)"
     )
     await update.message.reply_text(
         "🛡️ <b>Optional: Channel Chat ID</b> (or type <code>skip</code> to finish right now):",
@@ -5294,7 +5350,7 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"✅ <b>{safe_ch_name}</b> (<code>#{ch_no}</code>) Activated &amp; Posted to Main Channel!\n\n"
                 f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{ch_no}</code>)\n"
                 f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                f"• <b>Link Delivery:</b> AroLinks enabled inside bot (only 1 page ad)",
+                f"• <b>Link Delivery:</b> 100% Free • Private Protected (Bot Users Only)",
                 parse_mode=ParseMode.HTML,
             )
             ctx.user_data.clear()
@@ -5321,7 +5377,7 @@ async def cb_edit_field(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     labels = {
         "name": "new name",
-        "link": "new invite link (will refresh AroLinks automatically)",
+        "link": "new invite link",
         "description": "new description",
         "chat_id": "Channel Chat ID (e.g. -1001234567890 or type 'none' to remove)",
     }
@@ -5375,7 +5431,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"🎉 <b>Post Published to Main Channel!</b>\n\n"
                 f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{ch_no}</code>)\n"
                 f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                f"• <b>Link Delivery:</b> AroLinks enabled inside bot (only 1 page ad)",
+                f"• <b>Link Delivery:</b> 100% Free • Private Protected (Bot Users Only)",
                 parse_mode=ParseMode.HTML,
             )
         else:
@@ -5396,7 +5452,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     was_inactive = was_channel and not was_channel["is_active"]
 
     if field == "link":
-        db.update_channel(DB_PATH, channel_id, link=value, is_active=1, arolink_url="")
+        db.update_channel(DB_PATH, channel_id, link=value, is_active=1)
         ch_no = db.ensure_channel_number(DB_PATH, channel_id)
         invalidate_channel_cache()
         updated_ch = db.get_channel(DB_PATH, channel_id) or was_channel
@@ -5409,7 +5465,7 @@ async def ec_get_value(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                     f"✅ <b>Link updated, channel reactivated, and post re-published to Main Channel!</b>\n\n"
                     f"• <b>Channel:</b> <b>{safe_ch_name}</b> (<code>#{ch_no}</code>)\n"
                     f"• <b>Target Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
-                    f"• <b>Shortener:</b> AroLinks refreshed",
+                    f"• <b>Delivery:</b> 100% Free • Private Protected (Bot Users Only)",
                     parse_mode=ParseMode.HTML,
                 )
                 return ConversationHandler.END
@@ -5492,7 +5548,7 @@ async def cmd_reactivate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(
         "🔄 <b>Reactivate &amp; Repost Channels to Main Channel</b>\n\n"
         "• Tap any channel below to <b>reactivate it and re-send its post</b> to the Main Channel.\n"
-        "• Users tap <b>Get Channel Link</b> to receive the <b>AroLinks</b> button inside the bot (only 1 page ad).\n\n"
+        "• Users tap <b>Get Channel Link</b> to receive the private protected link inside the bot (100% Free, Bot Users Only).\n\n"
         f"📊 <b>Channels missing a Main Channel post:</b> <code>{len(needs_repost)}</code>",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
@@ -5547,7 +5603,7 @@ async def cb_reactivate_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
         if need_media:
             summary.append("\n<b>Needs Image / Attention:</b>\n" + "\n".join(need_media))
         summary.append(
-            "\n\n✅ <i>All previous buyers retain their access and will directly get the link without paying again!</i>"
+            "\n\n✅ <i>Verified bot users retain instant free private access!</i>"
         )
         await query.edit_message_text("\n".join(summary), parse_mode=ParseMode.HTML)
         return
@@ -5591,7 +5647,7 @@ async def cb_reactivate_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             f"• <b>Channel Tag:</b> <code>#{ch_no}</code>\n"
             f"• <b>Main Channel:</b> <code>{html.escape(str(info))}</code> (Message ID: <code>{msg_id}</code>)\n"
             f"• <b>/menu Status:</b> 🟢 Active\n"
-            f"• <b>Shortener:</b> AroLinks enabled inside bot (only 1 page ad)"
+            f"• <b>Delivery:</b> 100% Free • Private Protected (Bot Users Only)"
         )
         result_markup = None
     elif info == "NEED_MEDIA":
@@ -5847,8 +5903,6 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     active_min, period_lbl, ist_now = get_auto_post_interval_info()
     period_icon = "☀️" if period_lbl == "Day" else "🌙"
     auto_state = "🟢 ON" if is_auto_post_enabled() else "⏸️ PAUSED"
-    shortener = get_shortener()
-    ar_ok = "✅" if shortener.arolink_configured else "❌"
 
     next_tag = await asyncio.to_thread(db.preview_next_channel_no, DB_PATH)
     summary_text = (
@@ -5865,7 +5919,7 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"❌ Expired Links:    <b>{q_counts['expired']}</b>\n"
         f"⏱️ Auto-Poster:      <b>{auto_state}</b> ({period_icon} {period_lbl} {ist_now.strftime('%H:%M IST')}: every <b>{format_interval_label(active_min)}</b>)\n"
         f"🗓️ Schedule (IST):   Day <b>{format_short_interval(get_auto_post_day_interval_minutes())}</b> • Night <b>{format_short_interval(get_auto_post_night_interval_minutes())}</b>\n"
-        f"🔗 Shortener:        AroLinks {ar_ok} (1-page ad)</blockquote>"
+        f"🔒 Access Mode:      <b>100% Free • Private Protected (Bot Users Only)</b></blockquote>"
     )
     await update.message.reply_text(summary_text, parse_mode=ParseMode.HTML)
 
@@ -5889,7 +5943,7 @@ async def cmd_freshstart(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         f"• Post History logs in DB\n\n"
         f"<b>Will be kept safely:</b>\n"
         f"• 👥 All registered Users (<b>{stats['total_users']}</b>) &amp; bans\n"
-        f"• ⚙️ Main Channel, AroLinks token, Mandatory Channels &amp; IST Day/Night schedule\n\n"
+        f"• ⚙️ Main Channel, Mandatory Channels &amp; IST Day/Night schedule\n\n"
         "<i>After reset, the very next channel added/posted will be <b>#1</b> across Posts, /menu, Unlock Cards &amp; Admin!</i>",
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
@@ -5914,7 +5968,6 @@ async def cb_freshstart(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         _MONITOR_NOTIFIED_DEAD.clear()
         _MONITOR_NOTIFIED_QUEUE_DEAD.clear()
         _channel_consecutive_failures.clear()
-        _SHORTEN_LOCKS.clear()
         _LINK_ALIVE_CACHE.clear()
 
     await query.edit_message_text(
@@ -6028,7 +6081,7 @@ async def cmd_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text(
         "📢 <b>Create Channel Broadcast Post</b>\n\n"
         "This wizard publishes an announcement to your <b>Main Channel</b> with a <b>'Get Channel Link'</b> button.\n"
-        "When users tap it, the bot shows the <b>AroLinks</b> button (only 1 page ad) to unlock the final link!\n\n"
+        "When users tap it, the bot delivers the <b>100% Free Private Protected Link</b> (Bot Users Only, non-forwardable/non-copiable)!\n\n"
         "📸🎬 <b>Step 1/3:</b> Send a <b>Photo or Video</b> for the post.\n"
         "(Or type <code>skip</code> if you want a text-only announcement.)\n\n"
         "💡 <i>Tip: Use /add_links to batch-queue links for auto-posting (Day: 1h • Night: 3h IST)!</i>\n"
@@ -6355,14 +6408,14 @@ async def prompt_post_target(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def post_get_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Pricing step retired — all posts use AroLinks."""
+    """Pricing step retired — all channels are 100% free."""
     ctx.user_data["post_price"] = 0.0
     ctx.user_data["post_cross_price"] = None
     return await prompt_post_target(update, ctx)
 
 
 async def post_get_cross_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Cross-price step retired — all posts use AroLinks."""
+    """Cross-price step retired — all channels are 100% free."""
     ctx.user_data["post_cross_price"] = None
     return await prompt_post_target(update, ctx)
 
@@ -6619,7 +6672,7 @@ async def cb_post_publish(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
             f"📢 <b>Target Channel:</b> {html.escape(str(target))}\n"
             f"🔢 <b>Message ID:</b> <code>{msg.message_id}</code>\n"
             f"🔗 <b>Button Link:</b> <code>{html.escape(button_link_info)}</code>\n\n"
-            f"✅ Users tap the button to receive the AroLinks link inside the bot (only 1 page ad)!",
+            f"✅ Users tap the button to receive the 100% Free Private Protected link inside the bot!",
             parse_mode=ParseMode.HTML,
         )
     except Exception as exc:
@@ -6743,8 +6796,8 @@ async def cmd_getid(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def handle_chat_join_request(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Automatically verifies and handles join requests for private channels.
-    Approves if the requesting Telegram user has purchased access in database,
-    otherwise declines and blocks unauthorized users.
+    Approves ONLY if the requesting Telegram user is a registered, non-banned
+    bot user who unlocked this channel in the bot and stays subscribed to mandatory channels.
     """
     join_req = update.chat_join_request
     user = join_req.from_user
@@ -6755,13 +6808,19 @@ async def handle_chat_join_request(update: Update, ctx: ContextTypes.DEFAULT_TYP
         logger.warning("Join request for unmanaged chat %s (%d)", chat.title, chat.id)
         return
 
-    if await db_has_access(user.id, channel["id"]):
+    user_row = await asyncio.to_thread(db.get_user, DB_PATH, user.id)
+    is_registered = user_row is not None
+    banned = await is_user_banned(user.id)
+    has_unlock = await db_has_access(user.id, channel["id"])
+    unjoined_mand = await get_unjoined_mandatory_channels(ctx.bot, user.id)
+
+    if is_registered and not banned and has_unlock and not unjoined_mand:
         try:
             await join_req.approve()
-            logger.info("Approved join request for user %d (%s) in chat %s (%d)", user.id, user.first_name, chat.title, chat.id)
+            logger.info("Approved join request for bot user %d (%s) in chat %s (%d)", user.id, user.first_name, chat.title, chat.id)
             await ctx.bot.send_message(
                 chat_id=user.id,
-                text=f"✅ <b>Welcome to {chat.title}!</b>\nYour join request has been verified and approved.",
+                text=f"✅ <b>Welcome to {html.escape(chat.title or 'the channel')}!</b>\nYour private access has been verified and approved.",
                 parse_mode=ParseMode.HTML,
                 protect_content=True,
             )
@@ -6770,16 +6829,19 @@ async def handle_chat_join_request(update: Update, ctx: ContextTypes.DEFAULT_TYP
     else:
         try:
             await join_req.decline()
-            logger.warning("Declined unauthorized join request for user %d in chat %s (%d)", user.id, chat.title, chat.id)
+            logger.warning(
+                "Declined unauthorized join request for user %d in chat %s (%d) [reg=%s banned=%s unlock=%s]",
+                user.id, chat.title, chat.id, is_registered, banned, has_unlock,
+            )
             await ctx.bot.send_message(
                 chat_id=user.id,
                 text=(
-                    f"🚫 <b>Access Denied to {chat.title}</b>\n\n"
-                    f"You have not purchased access to this channel.\n"
-                    f"If you received this link from someone else, note that links are non-transferable.\n\n"
-                    f"👉 To purchase valid access, visit @{BOT_USERNAME}"
+                    f"🚫 <b>Access Denied to {html.escape(chat.title or 'this channel')}</b>\n\n"
+                    f"Only verified <b>@{BOT_USERNAME}</b> users can access this private link.\n"
+                    f"👉 Open @{BOT_USERNAME} to get your free private access link directly."
                 ),
                 parse_mode=ParseMode.HTML,
+                protect_content=True,
             )
         except Exception as exc:
             logger.warning("Failed to notify declined user %d: %s", user.id, exc)
@@ -6912,11 +6974,9 @@ async def post_init(app: Application) -> None:
     except Exception as exc:
         logger.warning("Could not refresh bot profile in post_init: %s", exc)
 
-    # 1. Verify shortener & inspector config on startup
-    shortener = get_shortener()
+    # 1. Verify delivery & inspector config on startup
     logger.info(
-        "Shortener ready — AroLinks: %s | Telethon Inspector: %s",
-        "ON" if shortener.arolink_configured else "MISSING",
+        "Bot Ready — Delivery Mode: 100% Free Private Protected (Bot Users Only) | Telethon Inspector: %s",
         "ON" if inspector.is_telethon_configured() else "web-fallback",
     )
 
@@ -6986,7 +7046,7 @@ async def post_init(app: Application) -> None:
 
 
 async def post_shutdown(app: Application) -> None:
-    """Cleanup batch link auto-poster, HTTP clients, Telethon session, and background workers on shutdown."""
+    """Cleanup batch link auto-poster, Telethon session, and background workers on shutdown."""
     for task_key, label in (
         ("queue_poster_task", "Batch link queue auto-poster"),
         ("backfill_task", "Metadata backfill worker"),
@@ -6996,9 +7056,6 @@ async def post_shutdown(app: Application) -> None:
         if task:
             task.cancel()
             logger.info("%s cancelled.", label)
-    if _SHORTENER_CLIENT is not None:
-        await _SHORTENER_CLIENT.close()
-        logger.info("Shortener HTTP client closed.")
     await inspector.close_telethon_client()
 
 
