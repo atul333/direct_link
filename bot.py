@@ -202,7 +202,110 @@ _TG_WEB_USER_AGENTS = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
 )
 _TG_WEB_UA_COUNTER = 0
-_LAST_CONFIRMED_LIVE_INVITE: Optional[str] = None
+# Bounded pool of recently confirmed-live private invite URLs: [(url, confirmed_ts), ...]
+_CONFIRMED_LIVE_INVITES: list[tuple[str, float]] = []
+_CONFIRMED_LIVE_INVITES_MAX = 10
+# Global t.me soft-throttle cooldown timestamp (epoch seconds) used to pause background monitors
+_TME_THROTTLE_UNTIL: float = 0.0
+_TME_THROTTLE_COOLDOWN_SECONDS = int(os.getenv("TME_THROTTLE_COOLDOWN_SECONDS", "180"))
+
+
+def _is_private_invite_url(url: str) -> bool:
+    u = (url or "").strip().lower()
+    return "/+" in u or "joinchat/" in u
+
+
+def _record_confirmed_live_invite(url: str) -> None:
+    """Record a private invite URL confirmed alive on t.me (newest first, capped)."""
+    clean = (url or "").strip()
+    if not clean or not _is_private_invite_url(clean):
+        return
+    now_ts = time.time()
+    _CONFIRMED_LIVE_INVITES[:] = [
+        (u, ts) for (u, ts) in _CONFIRMED_LIVE_INVITES if u != clean
+    ]
+    _CONFIRMED_LIVE_INVITES.insert(0, (clean, now_ts))
+    del _CONFIRMED_LIVE_INVITES[_CONFIRMED_LIVE_INVITES_MAX:]
+
+
+def _discard_confirmed_live_invite(url: str) -> None:
+    """Remove a stale/expired invite URL from the confirmed-live canary pool."""
+    clean = (url or "").strip()
+    if not clean:
+        return
+    _CONFIRMED_LIVE_INVITES[:] = [
+        (u, ts) for (u, ts) in _CONFIRMED_LIVE_INVITES if u != clean
+    ]
+
+
+def _mark_tme_throttled(seconds: Optional[int] = None) -> None:
+    """Pause background t.me scans briefly so Telegram's IP soft-throttle window can reset."""
+    global _TME_THROTTLE_UNTIL
+    wait = int(seconds if seconds is not None else _TME_THROTTLE_COOLDOWN_SECONDS)
+    _TME_THROTTLE_UNTIL = max(_TME_THROTTLE_UNTIL, time.time() + max(30, wait))
+
+
+def _tme_throttle_remaining() -> float:
+    return max(0.0, _TME_THROTTLE_UNTIL - time.time())
+
+
+def _collect_invite_canaries(exclude_url: str, max_count: int = 3) -> list[tuple[str, bool, bool]]:
+    """
+    Collect up to `max_count` distinct private invite URLs to distinguish a genuinely
+    expired link from Telegram t.me IP soft-throttling.
+
+    Returns a list of `(canary_url, is_trusted_source, is_recently_confirmed)`:
+      - `is_trusted_source=True` for invites previously confirmed alive in memory or
+        currently active in `channels` (can prove throttling if 2+ fail simultaneously).
+      - `is_trusted_source=False` for unverified pending queue links (only used to
+        DISPROVE throttling if any of them returns live preview metadata).
+    """
+    exclude_norm = (exclude_url or "").strip()
+    candidates: list[tuple[str, bool, bool]] = []
+    seen: set[str] = {exclude_norm}
+    now_ts = time.time()
+
+    # 1. Recently confirmed-live invites in this process (newest first)
+    for url, confirmed_ts in list(_CONFIRMED_LIVE_INVITES):
+        if url and url not in seen and _is_private_invite_url(url):
+            seen.add(url)
+            candidates.append((url, True, (now_ts - confirmed_ts) <= 900.0))
+            if len(candidates) >= max_count:
+                return candidates
+
+    # 2. Active posted channels from SQLite
+    try:
+        active_rows = db.get_active_channels(DB_PATH)
+        for ch in sorted(active_rows, key=lambda r: int(r["id"]), reverse=True):
+            raw = (row_get(ch, "link") or "").strip()
+            if not raw or not _is_private_invite_url(raw):
+                continue
+            norm_link, is_inv, _ = inspector.normalize_telegram_link(raw)
+            if is_inv and norm_link and norm_link not in seen:
+                seen.add(norm_link)
+                candidates.append((norm_link, True, False))
+                if len(candidates) >= max_count:
+                    return candidates
+    except Exception:
+        pass
+
+    # 3. Pending queue invite links (unverified — only disprove throttling if live)
+    try:
+        pending_rows = db.get_queue_links(DB_PATH, "pending", 10)
+        for qr in pending_rows:
+            raw = (row_get(qr, "link") or "").strip()
+            if not raw or not _is_private_invite_url(raw):
+                continue
+            norm_link, is_inv, _ = inspector.normalize_telegram_link(raw)
+            if is_inv and norm_link and norm_link not in seen:
+                seen.add(norm_link)
+                candidates.append((norm_link, False, False))
+                if len(candidates) >= max_count:
+                    return candidates
+    except Exception:
+        pass
+
+    return candidates
 
 
 async def _tg_web_get(url: str) -> httpx.Response:
@@ -2132,7 +2235,13 @@ async def _check_link_via_mtproto_optional(
     return None
 
 
-async def check_channel_link_alive(link: str, bot=None, chat_id=None) -> tuple[bool, str]:
+async def check_channel_link_alive(
+    link: str,
+    bot=None,
+    chat_id=None,
+    *,
+    max_attempts: int = 2,
+) -> tuple[bool, str]:
     """
     Check if a Telegram channel link is active and valid.
     Detects expired/revoked links, deleted channels, and Terms of Service bans
@@ -2284,8 +2393,6 @@ async def check_channel_link_alive(link: str, bot=None, chat_id=None) -> tuple[b
                 logger.debug("[LINK CHECK] Embed check transient failure for @%s: %s", public_slug, exc)
 
     # 5. Check the web preview of the link on t.me (cookie-less to prevent stel_ssid soft-throttling)
-    global _LAST_CONFIRMED_LIVE_INVITE
-
     def _extract_tme_title_and_extra(page_html: str) -> tuple[str, str]:
         m_t = re.search(
             r'class=["\'][^"\']*\btgme_page_title\b[^"\']*["\'][^>]*>\s*(?:<span[^>]*>)?(.*?)(?:</span>)?\s*</div>',
@@ -2309,13 +2416,16 @@ async def check_channel_link_alive(link: str, bot=None, chat_id=None) -> tuple[b
         e_val = html.unescape(re.sub(r"<[^>]+>", "", m_e.group(1)).strip()) if m_e else ""
         return t_val, e_val
 
-    for attempt in range(2):
+    attempts_count = max(1, int(max_attempts))
+    for attempt in range(attempts_count):
         try:
             resp = await _tg_web_get(clean_link)
             if resp.status_code in (429, 500, 502, 503, 504):
-                if attempt == 0:
+                if attempt + 1 < attempts_count:
                     await asyncio.sleep(1.5)
                     continue
+                if resp.status_code == 429:
+                    _mark_tme_throttled()
                 return False, f"Telegram rate limit / server busy (HTTP {resp.status_code})"
 
             if resp.status_code == 404:
@@ -2357,7 +2467,7 @@ async def check_channel_link_alive(link: str, bot=None, chat_id=None) -> tuple[b
 
             if title_str or extra_str:
                 if is_invite:
-                    _LAST_CONFIRMED_LIVE_INVITE = clean_link
+                    _record_confirmed_live_invite(clean_link)
                 display_title = title_str or api_title
                 if display_title and extra_str:
                     return True, f"{display_title} ({extra_str})"
@@ -2400,33 +2510,65 @@ async def check_channel_link_alive(link: str, bot=None, chat_id=None) -> tuple[b
                 return False, "Telegram rate limit / connection error (embed check busy)"
 
             # For private invite links returning the generic placeholder page ("Join group chat on Telegram"):
-            # Retry once after brief pause on a fresh cookie-less connection, then verify against a known-live
-            # invite canary to distinguish real expiry from Telegram IP soft-throttling!
+            # Retry once after brief pause on a fresh cookie-less connection, then verify against up to 3
+            # independent live/active invite canaries so a single stale/expired canary can NEVER poison checks!
             if is_invite:
-                if attempt == 0:
+                if attempt + 1 < attempts_count:
                     await asyncio.sleep(1.5)
                     continue
 
-                canary_url = _LAST_CONFIRMED_LIVE_INVITE
-                if canary_url and canary_url != clean_link:
+                canaries = await asyncio.to_thread(_collect_invite_canaries, clean_link, 3)
+                blank_trusted: list[tuple[str, bool]] = []
+                canary_confirmed_live = False
+
+                for c_idx, (canary_url, is_trusted, is_recent_mem) in enumerate(canaries):
+                    if c_idx > 0:
+                        await asyncio.sleep(0.35)
                     try:
                         c_resp = await _tg_web_get(canary_url)
+                        if c_resp.status_code in (429, 500, 502, 503, 504):
+                            _mark_tme_throttled()
+                            logger.warning(
+                                "[LINK CHECK] HTTP %d on canary %s while checking %s — t.me throttling.",
+                                c_resp.status_code, canary_url, clean_link,
+                            )
+                            return False, "Telegram rate limit (t.me temporarily throttling previews — retry in 1–2 min)"
                         if c_resp.status_code == 200:
                             c_title, c_extra = _extract_tme_title_and_extra(c_resp.text)
                             if c_title and c_title.lower() in _GENERIC_TG_PAGE_TITLES:
                                 c_title = ""
-                            if not c_title and not c_extra:
-                                logger.warning(
-                                    "[LINK CHECK] Soft-throttle detected on t.me (live canary %s also returned generic page) while checking %s",
-                                    canary_url, clean_link,
-                                )
-                                return False, "Telegram rate limit (t.me temporarily throttling previews — retry in 1–2 min)"
+                            if c_title or c_extra:
+                                # t.me invite previews ARE responding normally — drop any stale canaries that failed above
+                                for stale_url, _ in blank_trusted:
+                                    _discard_confirmed_live_invite(stale_url)
+                                _record_confirmed_live_invite(canary_url)
+                                canary_confirmed_live = True
+                                break
+                            if is_trusted:
+                                blank_trusted.append((canary_url, is_recent_mem))
                     except Exception:
-                        pass
+                        continue
 
+                if not canary_confirmed_live and blank_trusted:
+                    has_recent_canary = any(is_rec for _, is_rec in blank_trusted)
+                    if len(blank_trusted) >= 2 or has_recent_canary:
+                        # If only a single trusted canary existed and went blank, discard it so
+                        # a single expired link can never permanently lock future checks!
+                        if len(blank_trusted) == 1:
+                            _discard_confirmed_live_invite(blank_trusted[0][0])
+                        _mark_tme_throttled()
+                        logger.warning(
+                            "[LINK CHECK] Soft-throttle detected on t.me (%d trusted canaries returned generic page) while checking %s",
+                            len(blank_trusted), clean_link,
+                        )
+                        return False, "Telegram rate limit (t.me temporarily throttling previews — retry in 1–2 min)"
+                    # Only 1 older/uncorroborated trusted canary failed — prune it from memory
+                    _discard_confirmed_live_invite(blank_trusted[0][0])
+
+                _discard_confirmed_live_invite(clean_link)
                 logger.info(
-                    "[LINK CHECK] DEAD %s -> no preview metadata (is_invite=True, api_title=%r)",
-                    clean_link, api_title,
+                    "[LINK CHECK] DEAD %s -> no preview metadata (is_invite=True, api_title=%r, canary_ok=%s)",
+                    clean_link, api_title, canary_confirmed_live,
                 )
                 return False, "Invite link is expired, banned, or invalid"
 
@@ -2437,7 +2579,7 @@ async def check_channel_link_alive(link: str, bot=None, chat_id=None) -> tuple[b
             return False, embed_ban_reason or "Channel not available, banned, or not found"
 
         except Exception as exc:
-            if attempt == 0:
+            if attempt + 1 < attempts_count:
                 await asyncio.sleep(1.0)
                 continue
             logger.warning("[LINK CHECK] Network exception for %s: %s", clean_link, exc)
@@ -3154,11 +3296,9 @@ async def cb_recheck_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
 async def _is_tme_healthy() -> bool:
     """
     Verify Telegram's t.me preview endpoint is reachable and not soft-throttling
-    by checking our last known-live invite canary (if any) or https://t.me/telegram.
+    by checking our recent confirmed-live invite canaries (if any) and https://t.me/telegram.
     """
-    probes = []
-    if _LAST_CONFIRMED_LIVE_INVITE:
-        probes.append(_LAST_CONFIRMED_LIVE_INVITE)
+    probes: list[str] = [u for u, _ in _CONFIRMED_LIVE_INVITES[:2]]
     probes.append("https://t.me/telegram")
 
     for url in probes:
@@ -3179,21 +3319,30 @@ async def clean_expired_pending_queue_links(
     bot,
     *,
     notify_admins: bool = True,
+    ignore_cooldown: bool = False,
 ) -> dict:
     """
     Scan ALL pending links in `link_queue` (status = 'pending') and IMMEDIATELY DELETE
     each expired/banned link from the DB as soon as it is confirmed dead (double-verified,
-    skipping transient rate-limit/outage errors via live t.me canary check).
+    stopping early if Telegram soft-throttles t.me previews so the server IP can cool down).
     """
+    if not ignore_cooldown:
+        rem = _tme_throttle_remaining()
+        if rem > 0:
+            logger.info("[QUEUE CLEANER] Skipping scan — t.me cooldown active (%.0fs remaining).", rem)
+            return {"checked": 0, "alive": 0, "deleted": [], "transient_skips": 0, "throttled": True}
+
     pending_rows = await asyncio.to_thread(db.get_queue_links, DB_PATH, "pending", 500)
     if not pending_rows:
-        return {"checked": 0, "alive": 0, "deleted": [], "transient_skips": 0}
+        return {"checked": 0, "alive": 0, "deleted": [], "transient_skips": 0, "throttled": False}
 
-    step_delay = float(os.getenv("QUEUE_CLEANER_STEP_DELAY_SECONDS", "0.8"))
+    step_delay = float(os.getenv("QUEUE_CLEANER_STEP_DELAY_SECONDS", "2.0"))
     transient_keywords = ("rate limit", "connection error", "busy", "timeout", "timed out", "could not verify", "throttling")
+    throttle_keywords = ("rate limit", "throttling", "429")
     deleted_items: list[tuple[int, str, str]] = []
     alive_count = 0
     transient_skips = 0
+    throttled = False
 
     for idx, row in enumerate(pending_rows):
         if idx > 0:
@@ -3214,12 +3363,20 @@ async def clean_expired_pending_queue_links(
         low_detail = (detail or "").lower()
         if any(w in low_detail for w in transient_keywords):
             transient_skips += 1
+            if any(w in low_detail for w in throttle_keywords):
+                _mark_tme_throttled()
+                throttled = True
+                logger.warning(
+                    "[QUEUE CLEANER] t.me throttling detected at Q#%d — pausing remaining queue scan to let IP cool down.",
+                    qid,
+                )
+                break
             await asyncio.sleep(10.0)
             continue
 
-        # Double-verify after brief pause to rule out a momentary glitch
+        # Double-verify after brief pause (1 attempt to avoid hammering t.me)
         await asyncio.sleep(1.5)
-        is_alive2, detail2 = await check_channel_link_alive(link, bot=bot)
+        is_alive2, detail2 = await check_channel_link_alive(link, bot=bot, max_attempts=1)
         if is_alive2:
             alive_count += 1
             continue
@@ -3227,12 +3384,21 @@ async def clean_expired_pending_queue_links(
         low_detail2 = (detail2 or "").lower()
         if any(w in low_detail2 for w in transient_keywords):
             transient_skips += 1
+            if any(w in low_detail2 for w in throttle_keywords):
+                _mark_tme_throttled()
+                throttled = True
+                logger.warning(
+                    "[QUEUE CLEANER] t.me throttling detected on re-verify at Q#%d — pausing remaining queue scan.",
+                    qid,
+                )
+                break
             await asyncio.sleep(10.0)
             continue
 
         # Confirm t.me itself is reachable (not a server network outage) before deleting
         if alive_count == 0 and not await _is_tme_healthy():
             transient_skips += 1
+            throttled = True
             logger.warning(
                 "[QUEUE CLEANER] t.me health canary failed while checking #%d — pausing queue cleanup.",
                 qid,
@@ -3257,6 +3423,7 @@ async def clean_expired_pending_queue_links(
         "alive": alive_count,
         "deleted": deleted_items,
         "transient_skips": transient_skips,
+        "throttled": throttled,
     }
 
 
@@ -3270,8 +3437,38 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
          details (Channel No, Name, Target Channel, Msg ID, clickable Post Link) + 1-click Delete button.
     """
     async with _MONITOR_RUN_LOCK:
+        # Respect t.me cooldown on automatic background passes so the server IP stays unthrottled
+        if not force_remind:
+            rem = _tme_throttle_remaining()
+            if rem > 0:
+                logger.info("[10M LINK MONITOR] Skipping pass — t.me cooldown active (%.0fs remaining).", rem)
+                return {
+                    "queue_checked": 0,
+                    "queue_deleted": 0,
+                    "posted_checked": 0,
+                    "posted_alerted": 0,
+                    "deleted_items": [],
+                    "alerted_items": [],
+                    "throttled": True,
+                }
+
         # 1. Clean expired pending queue links immediately
-        queue_res = await clean_expired_pending_queue_links(bot, notify_admins=True)
+        queue_res = await clean_expired_pending_queue_links(
+            bot,
+            notify_admins=True,
+            ignore_cooldown=force_remind,
+        )
+        if queue_res.get("throttled"):
+            logger.warning("[10M LINK MONITOR] Pausing posted-channel scan this cycle — t.me throttling detected during queue scan.")
+            return {
+                "queue_checked": queue_res["checked"],
+                "queue_deleted": len(queue_res["deleted"]),
+                "posted_checked": 0,
+                "posted_alerted": 0,
+                "deleted_items": queue_res["deleted"],
+                "alerted_items": [],
+                "throttled": True,
+            }
 
         # 2. Gather all posted/active channels (deduplicated by canonical link key)
         raw_channels = await asyncio.to_thread(db.get_active_channels, DB_PATH)
@@ -3348,8 +3545,9 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
         ordered_targets.sort(key=lambda r: (r["channel_no"] or 999999, r["channel_id"] or 999999))
 
         remind_after = int(os.getenv("CHANNEL_ALERT_REMIND_SECONDS", "3600"))
-        step_delay = float(os.getenv("CHANNEL_MONITOR_STEP_DELAY_SECONDS", "2.0"))
+        step_delay = float(os.getenv("CHANNEL_MONITOR_STEP_DELAY_SECONDS", "2.5"))
         transient_keywords = ("rate limit", "connection error", "busy", "timeout", "timed out", "could not verify", "throttling")
+        throttle_keywords = ("rate limit", "throttling", "429")
         dead_confirmed: list[tuple[dict, str]] = []
         alive_count = 0
         transient_skips = 0
@@ -3374,12 +3572,19 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
             low_detail = (detail or "").lower()
             if any(w in low_detail for w in transient_keywords):
                 transient_skips += 1
+                if any(w in low_detail for w in throttle_keywords):
+                    _mark_tme_throttled()
+                    logger.warning(
+                        "[10M LINK MONITOR] t.me throttling detected while checking Channel #%s — pausing remaining scan to let IP cool down.",
+                        item.get("channel_no") or cid or qid,
+                    )
+                    break
                 await asyncio.sleep(15.0)
                 continue
 
-            # Double-verify after short pause to rule out temporary hiccups
+            # Double-verify after short pause (1 attempt to avoid hammering t.me)
             await asyncio.sleep(2.0)
-            is_alive2, detail2 = await check_channel_link_alive(link, bot=bot, chat_id=chat_id)
+            is_alive2, detail2 = await check_channel_link_alive(link, bot=bot, chat_id=chat_id, max_attempts=1)
             if is_alive2:
                 alive_count += 1
                 if cid:
@@ -3391,6 +3596,13 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
             low_detail2 = (detail2 or "").lower()
             if any(w in low_detail2 for w in transient_keywords):
                 transient_skips += 1
+                if any(w in low_detail2 for w in throttle_keywords):
+                    _mark_tme_throttled()
+                    logger.warning(
+                        "[10M LINK MONITOR] t.me throttling detected on re-verify of Channel #%s — pausing remaining scan.",
+                        item.get("channel_no") or cid or qid,
+                    )
+                    break
                 await asyncio.sleep(15.0)
                 continue
 
@@ -4712,14 +4924,31 @@ async def cmd_postnow(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "⏳ Extracting <b>Channel Name</b> and publishing to Main Channel (Free Private Bot-Only Delivery)…",
         parse_mode=ParseMode.HTML,
     )
-    ok, msg_info, info = await publish_queued_link(ctx.bot, queue_id=target_qid)
+    skipped_expired = 0
+    max_tries = 1 if target_qid is not None else 5
+    ok, msg_info, info = False, "No pending links in queue.", None
+    for _ in range(max_tries):
+        ok, msg_info, info = await publish_queued_link(ctx.bot, queue_id=target_qid)
+        if ok:
+            break
+        if target_qid is None and msg_info.startswith("EXPIRED:"):
+            skipped_expired += 1
+            await asyncio.sleep(1.0)
+            continue
+        break
+
     if ok and info:
         ch_no = info.get("channel_no") or info.get("channel_id") or info["queue_id"]
+        skip_note = (
+            f"\n🗑️ <i>Auto-removed {skipped_expired} expired link(s) before posting.</i>"
+            if skipped_expired
+            else ""
+        )
         await status_msg.edit_text(
             f"🎉 <b>Posted Channel #{ch_no} Successfully!</b> (Queue Q#{info['queue_id']})\n\n"
             f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
             f"🔒 <b>Access:</b> 100% Free • Private Protected Link (Bot Users Only)\n"
-            f"📢 <b>Main Channel:</b> <code>{html.escape(info['target'])}</code> (Msg <code>#{info['msg_id']}</code>)",
+            f"📢 <b>Main Channel:</b> <code>{html.escape(info['target'])}</code> (Msg <code>#{info['msg_id']}</code>){skip_note}",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
@@ -4849,15 +5078,31 @@ async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
             pass
     elif action == "post_next":
         await query.answer("⏳ Posting next queued link...")
-        ok, msg_info, info = await publish_queued_link(ctx.bot)
+        skipped_expired = 0
+        ok, msg_info, info = False, "No pending links in queue.", None
+        for _ in range(5):
+            ok, msg_info, info = await publish_queued_link(ctx.bot)
+            if ok:
+                break
+            if msg_info.startswith("EXPIRED:"):
+                skipped_expired += 1
+                await asyncio.sleep(1.0)
+                continue
+            break
+
         if ok and info:
             ch_no = info.get("channel_no") or info.get("channel_id") or info["queue_id"]
+            skip_note = (
+                f"\n🗑️ <i>Auto-removed {skipped_expired} expired link(s) before posting.</i>"
+                if skipped_expired
+                else ""
+            )
             await ctx.bot.send_message(
                 chat_id=query.message.chat_id,
                 text=(
                     f"🎉 <b>Posted Channel #{ch_no}!</b> (Queue Q#{info['queue_id']})\n"
                     f"📛 <b>Channel Name:</b> <b>{html.escape(info['channel_name'])}</b>\n"
-                    f"🔒 <b>Access:</b> 100% Free • Private Protected Link (Bot Users Only)"
+                    f"🔒 <b>Access:</b> 100% Free • Private Protected Link (Bot Users Only){skip_note}"
                 ),
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
@@ -6864,7 +7109,7 @@ async def verify_and_prune_active_channels_fast(bot) -> list:
         unique_channels.append(ch)
 
     unique_channels.sort(key=lambda r: r["id"])
-    sem = asyncio.Semaphore(6)
+    sem = asyncio.Semaphore(2)
     live_channels = []
 
     async def _check_one(ch):
@@ -6876,6 +7121,7 @@ async def verify_and_prune_active_channels_fast(bot) -> list:
 
         if is_generic_name and link:
             async with sem:
+                await asyncio.sleep(0.6)
                 is_alive, detail = await check_channel_link_alive(link, bot=bot, chat_id=chat_id)
             if is_alive:
                 link_title = extract_clean_title_from_alive_detail(detail)
