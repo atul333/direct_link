@@ -1998,8 +1998,13 @@ _GENERIC_TG_PAGE_TITLES = {
 
 _ADULT_RESTRICTION_REASONS = {"porno", "porn", "sensitive", "adult", "nsfw", "18+", "age"}
 
-_MTPROTO_CLIENT = None
-_MTPROTO_INIT_ATTEMPTED = False
+
+def _extract_floodwait_cooldown(detail: str) -> Optional[int]:
+    """Parse FloodWait duration (in seconds) from an MTProto rate-limit message if present."""
+    m = re.search(r"floodwait\s+(\d+)\s*s", detail or "", re.IGNORECASE)
+    if m:
+        return max(60, int(m.group(1)) + 15)
+    return None
 
 
 def _normalize_tg_html_text(raw_html: str) -> str:
@@ -2130,109 +2135,12 @@ async def _check_link_via_mtproto_optional(
     clean_link: str, is_invite: bool, public_slug: str
 ) -> Optional[tuple[bool, str]]:
     """
-    Optional deep MTProto check via Telethon (active only if TG_API_ID, TG_API_HASH,
-    and TG_STRING_SESSION are set in .env). Detects private-invite restriction_reason
-    (e.g. 'This channel can't be displayed because it violated Telegram's Terms of Service.').
-    Explicitly treats 18+ / sensitive / pornographic restrictions as ACTIVE.
-    Returns (is_alive, reason) if MTProto answered definitively, or None to use HTTP check.
+    Shared read-only MTProto check via `channel_inspector.check_link_via_telethon`
+    (active when TG_API_ID, TG_API_HASH, and TG_STRING_SESSION are configured in .env).
+    Uses ONE unified Telethon client & lock across the entire bot (preventing AuthKeyDuplicatedError),
+    never joins/leaves channels, and bypasses t.me web preview IP throttling completely.
     """
-    global _MTPROTO_CLIENT, _MTPROTO_INIT_ATTEMPTED
-    api_id_raw = os.getenv("TG_API_ID", "").strip()
-    api_hash = os.getenv("TG_API_HASH", "").strip()
-    str_session = os.getenv("TG_STRING_SESSION", "").strip()
-    if not (api_id_raw.isdigit() and api_hash and str_session):
-        return None
-
-    try:
-        from telethon import TelegramClient
-        from telethon.sessions import StringSession
-        from telethon.tl.functions.messages import CheckChatInviteRequest
-        from telethon.tl.functions.contacts import ResolveUsernameRequest
-        from telethon.errors import (
-            InviteHashExpiredError,
-            InviteHashInvalidError,
-            ChannelPrivateError,
-            ChannelInvalidError,
-            UsernameInvalidError,
-            UsernameNotOccupiedError,
-        )
-    except Exception:
-        return None
-
-    try:
-        if _MTPROTO_CLIENT is None and not _MTPROTO_INIT_ATTEMPTED:
-            _MTPROTO_INIT_ATTEMPTED = True
-            client = TelegramClient(StringSession(str_session), int(api_id_raw), api_hash)
-            await client.connect()
-            if await client.is_user_authorized():
-                _MTPROTO_CLIENT = client
-            else:
-                await client.disconnect()
-                return None
-
-        if _MTPROTO_CLIENT is None:
-            return None
-        if not _MTPROTO_CLIENT.is_connected():
-            await _MTPROTO_CLIENT.connect()
-
-        def _check_restrictions(obj) -> tuple[Optional[str], bool]:
-            """Returns (hard_ban_msg_or_None, is_adult_sensitive_flag)."""
-            is_adult_flagged = False
-            for target in (obj, getattr(obj, "chat", None)):
-                if target is None:
-                    continue
-                reasons = getattr(target, "restriction_reason", None) or []
-                for rr in reasons:
-                    r_platform = str(getattr(rr, "platform", "") or "").lower()
-                    r_reason = str(getattr(rr, "reason", "") or "").lower()
-                    r_text = str(getattr(rr, "text", "") or "").strip()
-                    ban_msg = _detect_telegram_ban_reason(r_text, allow_web_porn_notice=True)
-                    if ban_msg:
-                        return ban_msg, False
-                    if r_reason in _ADULT_RESTRICTION_REASONS or _is_telegram_adult_sensitive_notice(r_text):
-                        is_adult_flagged = True
-                        continue
-                    if r_platform == "all" and r_reason in ("terms", "tos", "copyright", "law", "illegal", "spam", "violence"):
-                        return f"Not available: {r_text or f'Restricted ({r_reason})'}", False
-            return None, is_adult_flagged
-
-        if is_invite:
-            if "/+" in clean_link:
-                inv_hash = clean_link.split("/+", 1)[1].split("?", 1)[0].strip("/")
-            else:
-                inv_hash = re.split(r"joinchat/", clean_link, maxsplit=1, flags=re.IGNORECASE)[1].split("?", 1)[0].strip("/")
-            try:
-                res = await _MTPROTO_CLIENT(CheckChatInviteRequest(inv_hash))
-            except (InviteHashExpiredError, InviteHashInvalidError, ChannelPrivateError, ChannelInvalidError):
-                return False, "Invite link is expired, banned, or invalid"
-            ban_msg, is_adult_flagged = _check_restrictions(res)
-            if ban_msg:
-                return False, ban_msg
-            title = getattr(res, "title", None) or getattr(getattr(res, "chat", None), "title", None) or "Active"
-            count = getattr(res, "participants_count", None)
-            if count:
-                return True, f"{title} ({count} members)"
-            if is_adult_flagged:
-                return True, f"{title} (18+ Sensitive Content)"
-            return True, str(title)
-        elif public_slug:
-            try:
-                res = await _MTPROTO_CLIENT(ResolveUsernameRequest(public_slug))
-            except (UsernameInvalidError, UsernameNotOccupiedError, ChannelPrivateError, ChannelInvalidError):
-                return False, "Channel not found or banned"
-            adult_title = ""
-            for ch_obj in getattr(res, "chats", None) or []:
-                ban_msg, is_adult_flagged = _check_restrictions(ch_obj)
-                if ban_msg:
-                    return False, ban_msg
-                if is_adult_flagged:
-                    adult_title = getattr(ch_obj, "title", None) or f"@{public_slug}"
-            if adult_title:
-                return True, f"{adult_title} (18+ Sensitive Content)"
-            return None
-    except Exception as exc:
-        logger.debug("[MTPROTO LINK CHECK] Skipped for %s: %s", clean_link, exc)
-    return None
+    return await inspector.check_link_via_telethon(clean_link, is_invite, public_slug)
 
 
 async def check_channel_link_alive(
@@ -3364,11 +3272,11 @@ async def clean_expired_pending_queue_links(
         if any(w in low_detail for w in transient_keywords):
             transient_skips += 1
             if any(w in low_detail for w in throttle_keywords):
-                _mark_tme_throttled()
+                _mark_tme_throttled(_extract_floodwait_cooldown(detail))
                 throttled = True
                 logger.warning(
-                    "[QUEUE CLEANER] t.me throttling detected at Q#%d — pausing remaining queue scan to let IP cool down.",
-                    qid,
+                    "[QUEUE CLEANER] Rate limit detected at Q#%d (%s) — pausing remaining queue scan to cool down.",
+                    qid, detail,
                 )
                 break
             await asyncio.sleep(10.0)
@@ -3385,11 +3293,11 @@ async def clean_expired_pending_queue_links(
         if any(w in low_detail2 for w in transient_keywords):
             transient_skips += 1
             if any(w in low_detail2 for w in throttle_keywords):
-                _mark_tme_throttled()
+                _mark_tme_throttled(_extract_floodwait_cooldown(detail2))
                 throttled = True
                 logger.warning(
-                    "[QUEUE CLEANER] t.me throttling detected on re-verify at Q#%d — pausing remaining queue scan.",
-                    qid,
+                    "[QUEUE CLEANER] Rate limit detected on re-verify at Q#%d (%s) — pausing remaining queue scan.",
+                    qid, detail2,
                 )
                 break
             await asyncio.sleep(10.0)
@@ -3573,10 +3481,10 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
             if any(w in low_detail for w in transient_keywords):
                 transient_skips += 1
                 if any(w in low_detail for w in throttle_keywords):
-                    _mark_tme_throttled()
+                    _mark_tme_throttled(_extract_floodwait_cooldown(detail))
                     logger.warning(
-                        "[10M LINK MONITOR] t.me throttling detected while checking Channel #%s — pausing remaining scan to let IP cool down.",
-                        item.get("channel_no") or cid or qid,
+                        "[10M LINK MONITOR] Rate limit detected while checking Channel #%s (%s) — pausing remaining scan.",
+                        item.get("channel_no") or cid or qid, detail,
                     )
                     break
                 await asyncio.sleep(15.0)
@@ -3597,10 +3505,10 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
             if any(w in low_detail2 for w in transient_keywords):
                 transient_skips += 1
                 if any(w in low_detail2 for w in throttle_keywords):
-                    _mark_tme_throttled()
+                    _mark_tme_throttled(_extract_floodwait_cooldown(detail2))
                     logger.warning(
-                        "[10M LINK MONITOR] t.me throttling detected on re-verify of Channel #%s — pausing remaining scan.",
-                        item.get("channel_no") or cid or qid,
+                        "[10M LINK MONITOR] Rate limit detected on re-verify of Channel #%s (%s) — pausing remaining scan.",
+                        item.get("channel_no") or cid or qid, detail2,
                     )
                     break
                 await asyncio.sleep(15.0)
@@ -4856,12 +4764,18 @@ def _build_queue_dashboard() -> tuple[str, InlineKeyboardMarkup]:
             next_run_str = f"in {mins}m {secs}s"
 
     next_tag = db.preview_next_channel_no(DB_PATH)
+    inspector_badge = (
+        f"⚡ Telethon MTProto ({'Count-Media' if inspector.is_telethon_media_count_enabled() else 'Read-Only • Zero t.me Throttle'})"
+        if inspector.is_telethon_configured()
+        else "🌐 Web Preview (Set TG_STRING_SESSION for MTProto)"
+    )
     lines = [
         "<blockquote><b>📋 Batch Link Queue &amp; Auto-Poster</b></blockquote>",
         "<blockquote>"
         f"⏳ <b>Pending:</b> <b>{counts['pending']}</b> | ✅ <b>Posted:</b> <b>{counts['posted']}</b> | 🏷️ <b>Next Channel Tag:</b> <b>#{next_tag}</b>\n"
         f"⏱️ <b>Auto-Post:</b> {'🟢 ON' if enabled else '⏸️ PAUSED'} • {period_icon} <b>{period_lbl} ({ist_now.strftime('%H:%M IST')})</b>: every <b>{format_interval_label(interval_min)}</b> • Next: <b>{next_run_str}</b>\n"
         f"🗓️ {format_schedule_summary()}\n"
+        f"📡 <b>Link Checker:</b> {inspector_badge}\n"
         f"🔒 <b>Delivery:</b> 100% Free • Private Protected (Bot Users Only)</blockquote>",
     ]
 
@@ -7208,11 +7122,17 @@ async def post_init(app: Application) -> None:
     except Exception as exc:
         logger.warning("Could not refresh bot profile in post_init: %s", exc)
 
-    # 1. Verify delivery & inspector config on startup
-    logger.info(
-        "Bot Ready — Delivery Mode: 100% Free Private Protected (Bot Users Only) | Telethon Inspector: %s",
-        "ON" if inspector.is_telethon_configured() else "web-fallback",
-    )
+    # 1. Verify delivery & Telethon MTProto inspector config on startup
+    if inspector.is_telethon_configured():
+        mtproto_ok = await inspector.warmup_telethon_client()
+        logger.info(
+            "Bot Ready — Delivery Mode: 100% Free Private Protected (Bot Users Only) | Telethon MTProto: %s",
+            inspector.get_telethon_status_label() if mtproto_ok else "FAILED (falling back to web preview)",
+        )
+    else:
+        logger.info(
+            "Bot Ready — Delivery Mode: 100% Free Private Protected (Bot Users Only) | Telethon MTProto: OFF (web-fallback)"
+        )
 
     # 2. Reconcile canonical `#` tags, recover deleted post media & prune duplicate active channels before /menu
     live_channels = None

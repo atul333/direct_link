@@ -1,13 +1,16 @@
 """
 generate_telethon_session.py — One-time helper to generate TG_STRING_SESSION for .env.
 
-This allows the bot to automatically open private Telegram channel invite links (t.me/+...)
-and copy exact Channel Name, Videos count, and Photos count before auto-posting every hour.
+This enables read-only Telegram MTProto checking (`CheckChatInviteRequest` /
+`ResolveUsernameRequest`) so the bot extracts exact Channel Names and checks private
+`t.me/+...` invite links natively WITHOUT `t.me` web preview IP throttling and WITHOUT
+joining or leaving any channels.
 
 Usage:
   1. Get your API ID and API Hash from https://my.telegram.org (API development tools).
   2. Run:  python generate_telethon_session.py
-  3. Paste the printed TG_API_ID, TG_API_HASH, and TG_STRING_SESSION lines into your .env file.
+  3. Paste the printed TG_API_ID, TG_API_HASH, TG_STRING_SESSION, and TELETHON_COUNT_MEDIA
+     lines into your server's `.env` file and restart the bot.
 """
 
 import os
@@ -42,7 +45,7 @@ def main() -> None:
         print(f"TG_API_ID={api_id}")
         print(f"TG_API_HASH={api_hash}")
         print(f"TG_STRING_SESSION={session_str}")
-        print("TELETHON_LEAVE_AFTER_INSPECT=true\n")
+        print("TELETHON_COUNT_MEDIA=false\n")
 
 
 if __name__ == "__main__":

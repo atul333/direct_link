@@ -25,6 +25,7 @@ import html
 import logging
 import os
 import re
+import time
 from typing import Any, Optional
 
 import httpx
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 _TELETHON_LOCK = asyncio.Lock()
 _TELETHON_CLIENT: Any = None
 _TELETHON_INIT_FAILED: bool = False
+_TELETHON_LAST_CALL_TS: float = 0.0
 
 _GENERIC_TITLES = {
     "not available",
@@ -155,6 +157,26 @@ def is_telethon_configured() -> bool:
     return bool(api_id.isdigit() and api_hash and str_session)
 
 
+def is_telethon_media_count_enabled() -> bool:
+    """
+    By default Telethon runs in 100% READ-ONLY mode (`TELETHON_COUNT_MEDIA=false`):
+    it uses `CheckChatInviteRequest` / `ResolveUsernameRequest` without ever joining
+    or leaving channels, eliminating join FloodWaits and `t.me` web throttling.
+    """
+    return os.getenv("TELETHON_COUNT_MEDIA", "false").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
+
+def get_telethon_status_label() -> str:
+    if not is_telethon_configured():
+        return "web-fallback"
+    if _TELETHON_INIT_FAILED:
+        return "session-error (re-run generate_telethon_session.py)"
+    mode = "count-media" if is_telethon_media_count_enabled() else "read-only"
+    return f"ON ({mode})"
+
+
 def _norm_html(raw: str) -> str:
     if not raw:
         return ""
@@ -272,8 +294,19 @@ async def _scrape_public_web_preview(public_slug: str) -> dict[str, Any]:
     return result
 
 
+async def _pace_telethon_call() -> None:
+    """Gentle minimum spacing between consecutive MTProto calls inside _TELETHON_LOCK."""
+    global _TELETHON_LAST_CALL_TS
+    min_gap = float(os.getenv("TELETHON_MIN_GAP_SECONDS", "0.4"))
+    now = time.monotonic()
+    elapsed = now - _TELETHON_LAST_CALL_TS
+    if _TELETHON_LAST_CALL_TS > 0 and elapsed < min_gap:
+        await asyncio.sleep(min_gap - elapsed)
+    _TELETHON_LAST_CALL_TS = time.monotonic()
+
+
 async def _get_telethon_client():
-    """Return an authorized Telethon client singleton if credentials are configured in .env."""
+    """Return the single shared authorized Telethon client singleton if configured in .env."""
     global _TELETHON_CLIENT, _TELETHON_INIT_FAILED
     if _TELETHON_INIT_FAILED or not is_telethon_configured():
         return None
@@ -286,24 +319,43 @@ async def _get_telethon_client():
         from telethon import TelegramClient
         from telethon.sessions import StringSession
     except ImportError:
-        logger.warning("[INSPECTOR] telethon package not installed; skipping MTProto media count inspection.")
+        logger.warning("[INSPECTOR] telethon package not installed; skipping MTProto inspection.")
         _TELETHON_INIT_FAILED = True
         return None
 
     if _TELETHON_CLIENT is None:
         client = TelegramClient(StringSession(str_session), api_id, api_hash)
-        await client.connect()
-        if not await client.is_user_authorized():
-            logger.warning("[INSPECTOR] TG_STRING_SESSION is not authorized; run generate_telethon_session.py.")
-            await client.disconnect()
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                logger.warning("[INSPECTOR] TG_STRING_SESSION is not authorized; run generate_telethon_session.py.")
+                await client.disconnect()
+                _TELETHON_INIT_FAILED = True
+                return None
+            _TELETHON_CLIENT = client
+            mode = "count-media" if is_telethon_media_count_enabled() else "read-only"
+            logger.info("[INSPECTOR] Telethon MTProto user session connected (mode=%s, zero t.me web throttling).", mode)
+        except Exception as exc:
+            logger.warning("[INSPECTOR] Failed to connect Telethon MTProto session: %s", exc)
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
             _TELETHON_INIT_FAILED = True
             return None
-        _TELETHON_CLIENT = client
-        logger.info("[INSPECTOR] Telethon MTProto user session connected for exact channel media counts.")
 
     if not _TELETHON_CLIENT.is_connected():
         await _TELETHON_CLIENT.connect()
     return _TELETHON_CLIENT
+
+
+async def warmup_telethon_client() -> bool:
+    """Connect and verify the shared Telethon MTProto client at bot startup."""
+    if not is_telethon_configured():
+        return False
+    async with _TELETHON_LOCK:
+        client = await _get_telethon_client()
+        return client is not None
 
 
 async def close_telethon_client() -> None:
@@ -317,23 +369,159 @@ async def close_telethon_client() -> None:
         _TELETHON_CLIENT = None
 
 
+async def _invalidate_telethon_session(reason: str) -> None:
+    """Disconnect and disable a revoked/duplicated session safely."""
+    global _TELETHON_CLIENT, _TELETHON_INIT_FAILED
+    logger.error("[INSPECTOR] Telethon session error (%s) — re-run generate_telethon_session.py!", reason)
+    _TELETHON_INIT_FAILED = True
+    if _TELETHON_CLIENT is not None:
+        try:
+            await _TELETHON_CLIENT.disconnect()
+        except Exception:
+            pass
+        _TELETHON_CLIENT = None
+
+
+def _check_mtproto_restrictions(obj) -> tuple[Optional[str], bool]:
+    """
+    Inspect Telethon `restriction_reason` on a ChatInvite/Channel object.
+    Returns `(hard_ban_msg_or_None, is_adult_sensitive_flag)`.
+    Explicitly treats 18+/sensitive/pornographic flags as ACTIVE (not banned).
+    """
+    is_adult_flagged = False
+    for target in (obj, getattr(obj, "chat", None)):
+        if target is None:
+            continue
+        for rr in getattr(target, "restriction_reason", None) or []:
+            r_platform = str(getattr(rr, "platform", "") or "").lower()
+            r_reason = str(getattr(rr, "reason", "") or "").lower()
+            r_text = str(getattr(rr, "text", "") or "").strip()
+            ban = _detect_ban_reason(r_text)
+            if ban:
+                return ban, False
+            if r_reason in _ADULT_REASONS or _is_adult_notice(r_text):
+                is_adult_flagged = True
+                continue
+            if r_platform == "all" and r_reason in (
+                "terms", "tos", "copyright", "law", "illegal", "spam", "violence"
+            ):
+                return f"Not available: {r_text or f'Restricted ({r_reason})'}", False
+    return None, is_adult_flagged
+
+
+async def check_link_via_telethon(
+    clean_link: str,
+    is_invite: bool,
+    public_slug: str,
+) -> Optional[tuple[bool, str]]:
+    """
+    Read-only MTProto liveness & title check using the single shared Telethon client.
+    Never joins or leaves channels and never touches https://t.me web previews.
+    Returns `(is_alive, detail_or_reason)` when Telethon answered definitively (including
+    FloodWait transient rate-limit notices), or `None` only when Telethon is not configured
+    or cannot resolve a non-channel entity.
+    """
+    if not is_telethon_configured():
+        return None
+
+    async with _TELETHON_LOCK:
+        client = await _get_telethon_client()
+        if client is None:
+            return None
+
+        try:
+            from telethon.tl.functions.messages import CheckChatInviteRequest
+            from telethon.tl.functions.contacts import ResolveUsernameRequest
+            from telethon.errors import (
+                InviteHashExpiredError,
+                InviteHashInvalidError,
+                ChannelPrivateError,
+                ChannelInvalidError,
+                UsernameInvalidError,
+                UsernameNotOccupiedError,
+                FloodWaitError,
+                AuthKeyDuplicatedError,
+                AuthKeyUnregisteredError,
+                SessionRevokedError,
+                UserDeactivatedBanError,
+            )
+        except Exception as exc:
+            logger.debug("[MTPROTO CHECK] Import error: %s", exc)
+            return None
+
+        try:
+            await _pace_telethon_call()
+            if is_invite:
+                inv_hash = extract_invite_hash(clean_link)
+                if not inv_hash:
+                    return False, "Invite link is expired, banned, or invalid"
+                try:
+                    res = await client(CheckChatInviteRequest(inv_hash))
+                except (InviteHashExpiredError, InviteHashInvalidError, ChannelPrivateError, ChannelInvalidError):
+                    return False, "Invite link is expired, banned, or invalid"
+                ban_msg, is_adult_flagged = _check_mtproto_restrictions(res)
+                if ban_msg:
+                    return False, ban_msg
+                title = str(
+                    getattr(res, "title", None)
+                    or getattr(getattr(res, "chat", None), "title", None)
+                    or "Active"
+                ).strip()
+                count = getattr(res, "participants_count", None)
+                if count:
+                    return True, f"{title} ({count:,} subscribers)"
+                if is_adult_flagged:
+                    return True, f"{title} (18+ Sensitive Content)"
+                return True, title
+            elif public_slug:
+                try:
+                    res = await client(ResolveUsernameRequest(public_slug))
+                except (UsernameInvalidError, UsernameNotOccupiedError, ChannelPrivateError, ChannelInvalidError):
+                    return False, "Channel not found or banned"
+                chats = getattr(res, "chats", None) or []
+                if not chats:
+                    return None
+                ch_obj = chats[0]
+                ban_msg, is_adult_flagged = _check_mtproto_restrictions(ch_obj)
+                if ban_msg:
+                    return False, ban_msg
+                title = str(getattr(ch_obj, "title", None) or f"@{public_slug}").strip()
+                count = getattr(ch_obj, "participants_count", None)
+                if is_adult_flagged:
+                    return True, f"{title} (18+ Sensitive Content)"
+                if count:
+                    return True, f"{title} ({count:,} subscribers)"
+                return True, title
+        except FloodWaitError as fw:
+            wait_s = int(getattr(fw, "seconds", 60) or 60)
+            logger.warning("[MTPROTO CHECK] Telethon FloodWait (%ds) checking %s", wait_s, clean_link)
+            return False, f"Telegram rate limit (MTProto FloodWait {wait_s}s — retry shortly)"
+        except (AuthKeyDuplicatedError, AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedBanError) as auth_exc:
+            await _invalidate_telethon_session(str(auth_exc))
+            return None
+        except Exception as exc:
+            logger.warning("[MTPROTO CHECK] Unexpected error for %s: %s", clean_link, exc)
+            return None
+    return None
+
+
 async def _inspect_via_telethon(
     clean_link: str,
     is_invite: bool,
     public_slug: str,
 ) -> Optional[dict[str, Any]]:
     """
-    Open the channel with the configured Telethon user session to copy exact:
-      - Channel Name
-      - Total Videos count (InputMessagesFilterVideo)
-      - Total Photos count (InputMessagesFilterPhotos)
-      - Subscribers count
-    For private invite links not yet joined, joins temporarily, reads exact counts,
-    then leaves cleanly (controlled by TELETHON_LEAVE_AFTER_INSPECT=true).
+    Inspect a channel with the configured Telethon user session:
+      - Default READ-ONLY mode (`TELETHON_COUNT_MEDIA=false`): calls only
+        `CheckChatInviteRequest` / `ResolveUsernameRequest` to get exact Channel Name,
+        subscribers, and active/expired/banned status — never joins or leaves any channel!
+      - Optional full media-count mode (`TELETHON_COUNT_MEDIA=true`): temporarily joins
+        private channels to count exact Photos/Videos, then leaves cleanly.
     """
     if not is_telethon_configured():
         return None
 
+    count_media = is_telethon_media_count_enabled()
     leave_after = os.getenv("TELETHON_LEAVE_AFTER_INSPECT", "true").strip().lower() not in (
         "0", "false", "no", "off"
     )
@@ -350,6 +538,7 @@ async def _inspect_via_telethon(
                 SearchRequest,
                 DeleteChatUserRequest,
             )
+            from telethon.tl.functions.contacts import ResolveUsernameRequest
             from telethon.tl.functions.channels import LeaveChannelRequest
             from telethon.tl.types import (
                 ChatInviteAlready,
@@ -368,28 +557,13 @@ async def _inspect_via_telethon(
                 UsernameInvalidError,
                 UsernameNotOccupiedError,
                 FloodWaitError,
+                AuthKeyDuplicatedError,
+                AuthKeyUnregisteredError,
+                SessionRevokedError,
+                UserDeactivatedBanError,
             )
         except Exception as exc:
             logger.debug("[INSPECTOR] Telethon setup error: %s", exc)
-            return None
-
-        def _check_restriction(obj) -> Optional[str]:
-            for target in (obj, getattr(obj, "chat", None)):
-                if target is None:
-                    continue
-                for rr in getattr(target, "restriction_reason", None) or []:
-                    r_platform = str(getattr(rr, "platform", "") or "").lower()
-                    r_reason = str(getattr(rr, "reason", "") or "").lower()
-                    r_text = str(getattr(rr, "text", "") or "").strip()
-                    ban = _detect_ban_reason(r_text)
-                    if ban:
-                        return ban
-                    if r_reason in _ADULT_REASONS or _is_adult_notice(r_text):
-                        continue
-                    if r_platform == "all" and r_reason in (
-                        "terms", "tos", "copyright", "law", "illegal", "spam", "violence"
-                    ):
-                        return r_text or f"Restricted ({r_reason})"
             return None
 
         async def _count_media(entity) -> tuple[int, int]:
@@ -439,6 +613,7 @@ async def _inspect_via_telethon(
         subscribers = ""
 
         try:
+            await _pace_telethon_call()
             if is_invite:
                 inv_hash = extract_invite_hash(clean_link)
                 if not inv_hash:
@@ -456,11 +631,11 @@ async def _inspect_via_telethon(
                         "source": "telethon",
                     }
 
-                ban = _check_restriction(inv)
+                ban, is_adult_flagged = _check_mtproto_restrictions(inv)
                 if ban:
                     return {
                         "is_alive": False,
-                        "status_reason": f"Not available: {ban}",
+                        "status_reason": ban,
                         "name": "",
                         "videos": "",
                         "photos": "",
@@ -473,10 +648,30 @@ async def _inspect_via_telethon(
                 if p_cnt:
                     subscribers = str(p_cnt)
 
+                # Read-only mode (default): NEVER join/leave channels — return exact title & subscribers immediately!
+                if not count_media:
+                    status_lbl = (
+                        f"{title} (18+ Sensitive Content)"
+                        if (title and is_adult_flagged)
+                        else (title or "Active")
+                    )
+                    logger.info(
+                        "[INSPECTOR] Telethon read-only extracted '%s' (subs=%s) for %s",
+                        title, subscribers or "n/a", clean_link,
+                    )
+                    return {
+                        "is_alive": True,
+                        "status_reason": status_lbl,
+                        "name": title,
+                        "videos": "",
+                        "photos": "",
+                        "subscribers": subscribers,
+                        "source": "telethon_readonly",
+                    }
+
                 if isinstance(inv, (ChatInviteAlready, ChatInvitePeek)):
                     entity = inv.chat
                 elif getattr(inv, "request_needed", False):
-                    # Join-request-only invite: cannot inspect media without admin approval, return title cleanly
                     return {
                         "is_alive": True,
                         "status_reason": f"{title or 'Active'} (Join-request channel)",
@@ -496,7 +691,6 @@ async def _inspect_via_telethon(
                             if not title:
                                 title = str(getattr(entity, "title", "") or "").strip()
                     except UserAlreadyParticipantError:
-                        # Retry CheckChatInviteRequest to obtain ChatInviteAlready.chat
                         inv2 = await client(CheckChatInviteRequest(inv_hash))
                         entity = getattr(inv2, "chat", None)
                     except InviteRequestSentError:
@@ -522,7 +716,7 @@ async def _inspect_via_telethon(
                         }
             elif public_slug:
                 try:
-                    entity = await client.get_entity(public_slug)
+                    res = await client(ResolveUsernameRequest(public_slug))
                 except (UsernameInvalidError, UsernameNotOccupiedError, ChannelPrivateError, ChannelInvalidError, ValueError):
                     return {
                         "is_alive": False,
@@ -533,11 +727,15 @@ async def _inspect_via_telethon(
                         "subscribers": "",
                         "source": "telethon",
                     }
-                ban = _check_restriction(entity)
+                chats = getattr(res, "chats", None) or []
+                if not chats:
+                    return None
+                entity = chats[0]
+                ban, is_adult_flagged = _check_mtproto_restrictions(entity)
                 if ban:
                     return {
                         "is_alive": False,
-                        "status_reason": f"Not available: {ban}",
+                        "status_reason": ban,
                         "name": "",
                         "videos": "",
                         "photos": "",
@@ -549,9 +747,29 @@ async def _inspect_via_telethon(
                 if p_cnt:
                     subscribers = str(p_cnt)
 
+                if not count_media:
+                    status_lbl = (
+                        f"{title} (18+ Sensitive Content)"
+                        if (title and is_adult_flagged)
+                        else (title or "Active")
+                    )
+                    logger.info(
+                        "[INSPECTOR] Telethon read-only resolved @%s -> '%s' (subs=%s)",
+                        public_slug, title, subscribers or "n/a",
+                    )
+                    return {
+                        "is_alive": True,
+                        "status_reason": status_lbl,
+                        "name": title,
+                        "videos": "",
+                        "photos": "",
+                        "subscribers": subscribers,
+                        "source": "telethon_readonly",
+                    }
+
             photos_str = ""
             videos_str = ""
-            if entity is not None:
+            if entity is not None and count_media:
                 try:
                     pho_n, vid_n = await _count_media(entity)
                     photos_str = str(pho_n)
@@ -586,7 +804,19 @@ async def _inspect_via_telethon(
                 "source": "telethon",
             }
         except FloodWaitError as fw:
-            logger.warning("[INSPECTOR] Telethon FloodWait (%ds) inspecting %s", fw.seconds, clean_link)
+            wait_s = int(getattr(fw, "seconds", 60) or 60)
+            logger.warning("[INSPECTOR] Telethon FloodWait (%ds) inspecting %s", wait_s, clean_link)
+            return {
+                "is_alive": False,
+                "status_reason": f"Telegram rate limit (MTProto FloodWait {wait_s}s — retry shortly)",
+                "name": title,
+                "videos": "",
+                "photos": "",
+                "subscribers": subscribers,
+                "source": "telethon_floodwait",
+            }
+        except (AuthKeyDuplicatedError, AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedBanError) as auth_exc:
+            await _invalidate_telethon_session(str(auth_exc))
             return None
         except Exception as exc:
             logger.warning("[INSPECTOR] Telethon inspection error for %s: %s", clean_link, exc)
@@ -636,7 +866,47 @@ async def fetch_channel_details(
     subscribers = ""
     source = "web_preview"
 
-    # 1. Public channel web preview (https://t.me/s/<slug>) — instant & zero login
+    # 1. Telethon MTProto user session FIRST when configured — works natively for BOTH
+    #    private `t.me/+...` invites AND public channels with ZERO `t.me` web throttling!
+    if is_telethon_configured():
+        tg_data = await _inspect_via_telethon(clean_link, is_invite, public_slug)
+        if tg_data is not None:
+            if not tg_data.get("is_alive"):
+                return {
+                    "clean_link": clean_link,
+                    "is_alive": False,
+                    "status_reason": tg_data.get("status_reason") or "Expired or banned",
+                    "name": tg_data.get("name") or name,
+                    "videos": "",
+                    "photos": "",
+                    "subscribers": "",
+                    "media_counts": "",
+                    "source": tg_data.get("source") or "telethon",
+                }
+            if tg_data.get("name"):
+                name = tg_data["name"]
+            if tg_data.get("videos") != "":
+                videos = tg_data["videos"]
+            if tg_data.get("photos") != "":
+                photos = tg_data["photos"]
+            if tg_data.get("subscribers"):
+                subscribers = tg_data["subscribers"]
+            source = tg_data.get("source") or "telethon"
+            final_videos = videos if videos != "" else ex_videos
+            final_photos = photos if photos != "" else ex_photos
+            return {
+                "clean_link": clean_link,
+                "is_alive": True,
+                "status_reason": tg_data.get("status_reason") or name or "Active",
+                "name": name or (f"@{public_slug}" if public_slug else "VIP Channel"),
+                "videos": final_videos,
+                "photos": final_photos,
+                "subscribers": subscribers,
+                "media_counts": format_media_counts_summary(final_photos, final_videos),
+                "source": source,
+            }
+
+    # 2. Public channel web preview (https://t.me/s/<slug>) — fallback when Telethon isn't configured
     if public_slug:
         web_data = await _scrape_public_web_preview(public_slug)
         if web_data.get("ban_reason"):
@@ -672,44 +942,6 @@ async def fetch_channel_details(
                 "media_counts": format_media_counts_summary(photos or "0", videos or "0"),
                 "source": "web_preview",
             }
-
-    # 2. Telethon MTProto user session (for private t.me/+ invites & hidden 18+ channels)
-    if is_telethon_configured() and (is_invite or not (videos or photos)):
-        tg_data = await _inspect_via_telethon(clean_link, is_invite, public_slug)
-        if tg_data is not None:
-            if not tg_data.get("is_alive"):
-                return {
-                    "clean_link": clean_link,
-                    "is_alive": False,
-                    "status_reason": tg_data.get("status_reason") or "Expired or banned",
-                    "name": tg_data.get("name") or name,
-                    "videos": "",
-                    "photos": "",
-                    "subscribers": "",
-                    "media_counts": "",
-                    "source": tg_data.get("source") or "telethon",
-                }
-            if tg_data.get("name"):
-                name = tg_data["name"]
-            if tg_data.get("videos") != "":
-                videos = tg_data["videos"]
-            if tg_data.get("photos") != "":
-                photos = tg_data["photos"]
-            if tg_data.get("subscribers"):
-                subscribers = tg_data["subscribers"]
-            source = tg_data.get("source") or "telethon"
-            if videos != "" or photos != "":
-                return {
-                    "clean_link": clean_link,
-                    "is_alive": True,
-                    "status_reason": tg_data.get("status_reason") or name or "Active",
-                    "name": name or (f"@{public_slug}" if public_slug else "VIP Channel"),
-                    "videos": videos if videos != "" else "0",
-                    "photos": photos if photos != "" else "0",
-                    "subscribers": subscribers,
-                    "media_counts": format_media_counts_summary(photos or "0", videos or "0"),
-                    "source": source,
-                }
 
     # 3. Fallback: existing bot link-liveness check (t.me preview + embed + 18+ handling)
     is_alive = True
