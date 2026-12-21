@@ -36,6 +36,20 @@ _TELETHON_LOCK = asyncio.Lock()
 _TELETHON_CLIENT: Any = None
 _TELETHON_INIT_FAILED: bool = False
 _TELETHON_LAST_CALL_TS: float = 0.0
+_MTPROTO_FLOOD_WAIT_UNTIL: float = 0.0
+
+
+def get_mtproto_flood_wait_remaining() -> int:
+    """Seconds remaining in an active Telethon MTProto FloodWait (0 if clear)."""
+    rem = _MTPROTO_FLOOD_WAIT_UNTIL - time.time()
+    return int(rem) + 1 if rem > 0 else 0
+
+
+def _record_mtproto_flood_wait(seconds: int) -> int:
+    global _MTPROTO_FLOOD_WAIT_UNTIL
+    wait_s = max(10, int(seconds or 60))
+    _MTPROTO_FLOOD_WAIT_UNTIL = max(_MTPROTO_FLOOD_WAIT_UNTIL, time.time() + wait_s + 5)
+    return wait_s
 
 _GENERIC_TITLES = {
     "not available",
@@ -424,7 +438,14 @@ async def check_link_via_telethon(
     if not is_telethon_configured():
         return None
 
+    fw_rem = get_mtproto_flood_wait_remaining()
+    if fw_rem > 0:
+        return False, f"Telegram rate limit (MTProto FloodWait {fw_rem}s remaining — retry after cooldown)"
+
     async with _TELETHON_LOCK:
+        fw_rem = get_mtproto_flood_wait_remaining()
+        if fw_rem > 0:
+            return False, f"Telegram rate limit (MTProto FloodWait {fw_rem}s remaining — retry after cooldown)"
         client = await _get_telethon_client()
         if client is None:
             return None
@@ -493,7 +514,7 @@ async def check_link_via_telethon(
                     return True, f"{title} ({count:,} subscribers)"
                 return True, title
         except FloodWaitError as fw:
-            wait_s = int(getattr(fw, "seconds", 60) or 60)
+            wait_s = _record_mtproto_flood_wait(int(getattr(fw, "seconds", 60) or 60))
             logger.warning("[MTPROTO CHECK] Telethon FloodWait (%ds) checking %s", wait_s, clean_link)
             return False, f"Telegram rate limit (MTProto FloodWait {wait_s}s — retry shortly)"
         except (AuthKeyDuplicatedError, AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedBanError) as auth_exc:
@@ -521,12 +542,35 @@ async def _inspect_via_telethon(
     if not is_telethon_configured():
         return None
 
+    fw_rem = get_mtproto_flood_wait_remaining()
+    if fw_rem > 0:
+        return {
+            "is_alive": False,
+            "status_reason": f"Telegram rate limit (MTProto FloodWait {fw_rem}s remaining — retry after cooldown)",
+            "name": "",
+            "videos": "",
+            "photos": "",
+            "subscribers": "",
+            "source": "telethon_floodwait",
+        }
+
     count_media = is_telethon_media_count_enabled()
     leave_after = os.getenv("TELETHON_LEAVE_AFTER_INSPECT", "true").strip().lower() not in (
         "0", "false", "no", "off"
     )
 
     async with _TELETHON_LOCK:
+        fw_rem = get_mtproto_flood_wait_remaining()
+        if fw_rem > 0:
+            return {
+                "is_alive": False,
+                "status_reason": f"Telegram rate limit (MTProto FloodWait {fw_rem}s remaining — retry after cooldown)",
+                "name": "",
+                "videos": "",
+                "photos": "",
+                "subscribers": "",
+                "source": "telethon_floodwait",
+            }
         try:
             client = await _get_telethon_client()
             if client is None:
@@ -804,7 +848,7 @@ async def _inspect_via_telethon(
                 "source": "telethon",
             }
         except FloodWaitError as fw:
-            wait_s = int(getattr(fw, "seconds", 60) or 60)
+            wait_s = _record_mtproto_flood_wait(int(getattr(fw, "seconds", 60) or 60))
             logger.warning("[INSPECTOR] Telethon FloodWait (%ds) inspecting %s", wait_s, clean_link)
             return {
                 "is_alive": False,

@@ -246,7 +246,12 @@ def _mark_tme_throttled(seconds: Optional[int] = None) -> None:
 
 
 def _tme_throttle_remaining() -> float:
-    return max(0.0, _TME_THROTTLE_UNTIL - time.time())
+    mtproto_rem = float(inspector.get_mtproto_flood_wait_remaining())
+    return max(0.0, _TME_THROTTLE_UNTIL - time.time(), mtproto_rem)
+
+
+# Round-robin recency tracker for 10-minute background monitor: {canonical_link_key: last_checked_ts}
+_MONITOR_LAST_CHECKED: dict[str, float] = {}
 
 
 def _collect_invite_canaries(exclude_url: str, max_count: int = 3) -> list[tuple[str, bool, bool]]:
@@ -3228,44 +3233,100 @@ async def clean_expired_pending_queue_links(
     *,
     notify_admins: bool = True,
     ignore_cooldown: bool = False,
+    max_checks: Optional[int] = None,
 ) -> dict:
     """
-    Scan ALL pending links in `link_queue` (status = 'pending') and IMMEDIATELY DELETE
-    each expired/banned link from the DB as soon as it is confirmed dead (double-verified,
-    stopping early if Telegram soft-throttles t.me previews so the server IP can cool down).
+    Scan a rate-limit-safe batch of pending links in `link_queue` (ordered oldest-checked-first,
+    prioritizing the next upcoming links to post) and IMMEDIATELY DELETE any confirmed
+    expired/banned link from the DB.
+    Caps checks per cycle so Telethon MTProto (`CheckChatInviteRequest`) never hits FloodWait.
     """
+    # Always respect an active Telegram MTProto FloodWait — retrying early only extends it!
+    fw_rem = inspector.get_mtproto_flood_wait_remaining()
+    if fw_rem > 0:
+        logger.info("[QUEUE CLEANER] Skipping scan — MTProto FloodWait active (%ds remaining).", fw_rem)
+        return {
+            "checked": 0,
+            "total": 0,
+            "alive": 0,
+            "deleted": [],
+            "transient_skips": 0,
+            "throttled": True,
+            "cooldown_remaining": fw_rem,
+        }
+
     if not ignore_cooldown:
         rem = _tme_throttle_remaining()
         if rem > 0:
-            logger.info("[QUEUE CLEANER] Skipping scan — t.me cooldown active (%.0fs remaining).", rem)
-            return {"checked": 0, "alive": 0, "deleted": [], "transient_skips": 0, "throttled": True}
+            logger.info("[QUEUE CLEANER] Skipping scan — cooldown active (%.0fs remaining).", rem)
+            return {
+                "checked": 0,
+                "total": 0,
+                "alive": 0,
+                "deleted": [],
+                "transient_skips": 0,
+                "throttled": True,
+                "cooldown_remaining": int(rem),
+            }
 
     pending_rows = await asyncio.to_thread(db.get_queue_links, DB_PATH, "pending", 500)
     if not pending_rows:
-        return {"checked": 0, "alive": 0, "deleted": [], "transient_skips": 0, "throttled": False}
+        return {
+            "checked": 0,
+            "total": 0,
+            "alive": 0,
+            "deleted": [],
+            "transient_skips": 0,
+            "throttled": False,
+            "cooldown_remaining": 0,
+        }
 
-    step_delay = float(os.getenv("QUEUE_CLEANER_STEP_DELAY_SECONDS", "2.0"))
+    using_mtproto = inspector.is_telethon_configured()
+    default_batch = int(os.getenv("MONITOR_QUEUE_BATCH_SIZE", "6" if using_mtproto else "12"))
+    batch_limit = max(1, int(max_checks if max_checks is not None else default_batch))
+    recheck_ttl = int(os.getenv("MONITOR_RECHECK_TTL_SECONDS", "1800"))
+    step_delay = float(os.getenv("QUEUE_CLEANER_STEP_DELAY_SECONDS", "4.0" if using_mtproto else "2.5"))
     transient_keywords = ("rate limit", "connection error", "busy", "timeout", "timed out", "could not verify", "throttling")
-    throttle_keywords = ("rate limit", "throttling", "429")
+    throttle_keywords = ("rate limit", "throttling", "429", "floodwait")
+
+    # Prioritize oldest-checked / never-checked links (tie-break by queue ID so next-to-post goes first!)
+    now_ts = time.time()
+    candidates: list[tuple[float, int, Any]] = []
+    for row in pending_rows:
+        qid = int(row["id"])
+        link = (row["link"] or "").strip()
+        canon = _canonical_telegram_link_key(link) or f"q:{qid}"
+        last_chk = _MONITOR_LAST_CHECKED.get(canon, 0.0)
+        if not ignore_cooldown and last_chk > 0 and (now_ts - last_chk) < recheck_ttl:
+            continue
+        candidates.append((last_chk, qid, row))
+
+    candidates.sort(key=lambda t: (t[0], t[1]))
+    batch_rows = [t[2] for t in candidates[:batch_limit]]
+
     deleted_items: list[tuple[int, str, str]] = []
     alive_count = 0
+    checked_count = 0
     transient_skips = 0
     throttled = False
 
-    for idx, row in enumerate(pending_rows):
+    for idx, row in enumerate(batch_rows):
         if idx > 0:
             await asyncio.sleep(step_delay)
         qid = int(row["id"])
         link = (row["link"] or "").strip()
+        canon = _canonical_telegram_link_key(link) or f"q:{qid}"
         if not link:
             if await asyncio.to_thread(db.delete_queue_link, DB_PATH, qid):
                 deleted_items.append((qid, "", "Empty link"))
                 logger.warning("[QUEUE CLEANER] Deleted empty pending queue link #%d immediately.", qid)
             continue
 
+        checked_count += 1
         is_alive, detail = await check_channel_link_alive(link, bot=bot)
         if is_alive:
             alive_count += 1
+            _MONITOR_LAST_CHECKED[canon] = time.time()
             continue
 
         low_detail = (detail or "").lower()
@@ -3282,44 +3343,49 @@ async def clean_expired_pending_queue_links(
             await asyncio.sleep(10.0)
             continue
 
-        # Double-verify after brief pause (1 attempt to avoid hammering t.me)
-        await asyncio.sleep(1.5)
-        is_alive2, detail2 = await check_channel_link_alive(link, bot=bot, max_attempts=1)
-        if is_alive2:
-            alive_count += 1
-            continue
+        # Authoritative MTProto InviteHashExpired/Banned doesn't need a redundant 2nd RPC call;
+        # only double-verify on web-preview fallback to save MTProto quota!
+        reason = detail or "Expired or banned"
+        if not using_mtproto:
+            await asyncio.sleep(1.5)
+            is_alive2, detail2 = await check_channel_link_alive(link, bot=bot, max_attempts=1)
+            if is_alive2:
+                alive_count += 1
+                _MONITOR_LAST_CHECKED[canon] = time.time()
+                continue
 
-        low_detail2 = (detail2 or "").lower()
-        if any(w in low_detail2 for w in transient_keywords):
-            transient_skips += 1
-            if any(w in low_detail2 for w in throttle_keywords):
-                _mark_tme_throttled(_extract_floodwait_cooldown(detail2))
+            low_detail2 = (detail2 or "").lower()
+            if any(w in low_detail2 for w in transient_keywords):
+                transient_skips += 1
+                if any(w in low_detail2 for w in throttle_keywords):
+                    _mark_tme_throttled(_extract_floodwait_cooldown(detail2))
+                    throttled = True
+                    logger.warning(
+                        "[QUEUE CLEANER] Rate limit detected on re-verify at Q#%d (%s) — pausing remaining queue scan.",
+                        qid, detail2,
+                    )
+                    break
+                await asyncio.sleep(10.0)
+                continue
+
+            # Confirm t.me itself is reachable (not a server network outage) before deleting
+            if alive_count == 0 and not await _is_tme_healthy():
+                transient_skips += 1
                 throttled = True
                 logger.warning(
-                    "[QUEUE CLEANER] Rate limit detected on re-verify at Q#%d (%s) — pausing remaining queue scan.",
-                    qid, detail2,
+                    "[QUEUE CLEANER] t.me health canary failed while checking #%d — pausing queue cleanup.",
+                    qid,
                 )
                 break
-            await asyncio.sleep(10.0)
-            continue
-
-        # Confirm t.me itself is reachable (not a server network outage) before deleting
-        if alive_count == 0 and not await _is_tme_healthy():
-            transient_skips += 1
-            throttled = True
-            logger.warning(
-                "[QUEUE CLEANER] t.me health canary failed while checking #%d — pausing queue cleanup.",
-                qid,
-            )
-            break
+            reason = detail2 or detail or "Expired or banned"
 
         # Delete from `link_queue` IMMEDIATELY right here (do not wait for the entire batch!)
-        reason = detail2 or detail or "Expired or banned"
         fresh = await asyncio.to_thread(db.get_queue_link_by_id, DB_PATH, qid)
         if not fresh or str(fresh["status"]) != "pending":
             continue
         ok_del = await asyncio.to_thread(db.delete_queue_link, DB_PATH, qid)
         if ok_del:
+            _MONITOR_LAST_CHECKED.pop(canon, None)
             deleted_items.append((qid, link, reason))
             logger.warning("[QUEUE CLEANER] Deleted expired pending queue link #%d immediately (%s): %s", qid, link, reason)
 
@@ -3327,55 +3393,88 @@ async def clean_expired_pending_queue_links(
         await _notify_admins_deleted_queue_links(bot, deleted_items)
 
     return {
-        "checked": len(pending_rows),
+        "checked": checked_count,
+        "total": len(pending_rows),
         "alive": alive_count,
         "deleted": deleted_items,
         "transient_skips": transient_skips,
         "throttled": throttled,
+        "cooldown_remaining": int(_tme_throttle_remaining()),
     }
 
 
 async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) -> dict:
     """
-    Single pass of the periodic 10-minute link health check:
-      1. Checks ALL pending links in `link_queue` — IMMEDIATELY DELETES any expired/banned
-         link from the queue and informs admins what was deleted.
-      2. Checks ALL posted/active channels (`channels WHERE is_active = 1` + `link_queue WHERE status = 'posted'`) —
-         DOES NOT auto-delete sent Main Channel posts; instead informs admins with full post
-         details (Channel No, Name, Target Channel, Msg ID, clickable Post Link) + 1-click Delete button.
+    Single pass of the periodic 10-minute link health check (gentle round-robin batch so
+    Telegram MTProto CheckChatInviteRequest never hits FloodWait):
+      1. Checks oldest-checked pending links in `link_queue` — IMMEDIATELY DELETES any
+         expired/banned link from the queue and informs admins.
+      2. Checks oldest-checked posted/active channels — DOES NOT auto-delete sent Main Channel
+         posts; instead informs admins with full post details + 1-click Delete button.
     """
     async with _MONITOR_RUN_LOCK:
-        # Respect t.me cooldown on automatic background passes so the server IP stays unthrottled
+        # Always respect an active MTProto FloodWait (even on manual clicks — retrying extends penalty!)
+        fw_rem = inspector.get_mtproto_flood_wait_remaining()
+        if fw_rem > 0:
+            logger.info("[10M LINK MONITOR] Skipping pass — MTProto FloodWait active (%ds remaining).", fw_rem)
+            return {
+                "queue_checked": 0,
+                "queue_total": 0,
+                "queue_deleted": 0,
+                "posted_checked": 0,
+                "posted_total": 0,
+                "posted_alerted": 0,
+                "deleted_items": [],
+                "alerted_items": [],
+                "throttled": True,
+                "cooldown_remaining": fw_rem,
+            }
+
+        # Respect general cooldown on automatic background passes
         if not force_remind:
             rem = _tme_throttle_remaining()
             if rem > 0:
-                logger.info("[10M LINK MONITOR] Skipping pass — t.me cooldown active (%.0fs remaining).", rem)
+                logger.info("[10M LINK MONITOR] Skipping pass — cooldown active (%.0fs remaining).", rem)
                 return {
                     "queue_checked": 0,
+                    "queue_total": 0,
                     "queue_deleted": 0,
                     "posted_checked": 0,
+                    "posted_total": 0,
                     "posted_alerted": 0,
                     "deleted_items": [],
                     "alerted_items": [],
                     "throttled": True,
+                    "cooldown_remaining": int(rem),
                 }
 
-        # 1. Clean expired pending queue links immediately
+        using_mtproto = inspector.is_telethon_configured()
+        q_batch = int(os.getenv("MONITOR_QUEUE_BATCH_SIZE", "6" if using_mtproto else "12"))
+        p_batch = int(os.getenv("MONITOR_POSTED_BATCH_SIZE", "6" if using_mtproto else "12"))
+        if force_remind:
+            q_batch = min(q_batch + 2, 8) if using_mtproto else q_batch
+            p_batch = min(p_batch + 2, 8) if using_mtproto else p_batch
+
+        # 1. Clean expired pending queue links immediately (gentle batch)
         queue_res = await clean_expired_pending_queue_links(
             bot,
             notify_admins=True,
             ignore_cooldown=force_remind,
+            max_checks=q_batch,
         )
         if queue_res.get("throttled"):
-            logger.warning("[10M LINK MONITOR] Pausing posted-channel scan this cycle — t.me throttling detected during queue scan.")
+            logger.warning("[10M LINK MONITOR] Pausing posted-channel scan this cycle — rate limit detected during queue scan.")
             return {
                 "queue_checked": queue_res["checked"],
+                "queue_total": queue_res.get("total", queue_res["checked"]),
                 "queue_deleted": len(queue_res["deleted"]),
                 "posted_checked": 0,
+                "posted_total": 0,
                 "posted_alerted": 0,
                 "deleted_items": queue_res["deleted"],
                 "alerted_items": [],
                 "throttled": True,
+                "cooldown_remaining": queue_res.get("cooldown_remaining", int(_tme_throttle_remaining())),
             }
 
         # 2. Gather all posted/active channels (deduplicated by canonical link key)
@@ -3453,24 +3552,44 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
         ordered_targets.sort(key=lambda r: (r["channel_no"] or 999999, r["channel_id"] or 999999))
 
         remind_after = int(os.getenv("CHANNEL_ALERT_REMIND_SECONDS", "3600"))
-        step_delay = float(os.getenv("CHANNEL_MONITOR_STEP_DELAY_SECONDS", "2.5"))
+        recheck_ttl = int(os.getenv("MONITOR_RECHECK_TTL_SECONDS", "1800"))
+        step_delay = float(os.getenv("CHANNEL_MONITOR_STEP_DELAY_SECONDS", "4.0" if using_mtproto else "2.5"))
         transient_keywords = ("rate limit", "connection error", "busy", "timeout", "timed out", "could not verify", "throttling")
-        throttle_keywords = ("rate limit", "throttling", "429")
+        throttle_keywords = ("rate limit", "throttling", "429", "floodwait")
+
+        # Select oldest-checked rotating batch of posted channels so MTProto quota stays clean
+        now_sel = time.time()
+        posted_candidates: list[tuple[float, int, dict]] = []
+        for item in ordered_targets:
+            c_key = _canonical_telegram_link_key(item["link"]) or item["link"]
+            last_chk = _MONITOR_LAST_CHECKED.get(c_key, 0.0)
+            if not force_remind and last_chk > 0 and (now_sel - last_chk) < recheck_ttl:
+                continue
+            posted_candidates.append((last_chk, int(item["channel_no"] or 999999), item))
+
+        posted_candidates.sort(key=lambda t: (t[0], t[1]))
+        batch_targets = [t[2] for t in posted_candidates[:p_batch]]
+
         dead_confirmed: list[tuple[dict, str]] = []
         alive_count = 0
+        posted_checked_count = 0
         transient_skips = 0
+        posted_throttled = False
 
-        for idx, item in enumerate(ordered_targets):
-            if idx > 0:
+        for idx, item in enumerate(batch_targets):
+            if idx > 0 or queue_res["checked"] > 0:
                 await asyncio.sleep(step_delay)
             cid = item["channel_id"]
             qid = item["queue_id"]
             link = item["link"]
             chat_id = item["chat_id"]
+            c_key = _canonical_telegram_link_key(link) or link
 
+            posted_checked_count += 1
             is_alive, detail = await check_channel_link_alive(link, bot=bot, chat_id=chat_id)
             if is_alive:
                 alive_count += 1
+                _MONITOR_LAST_CHECKED[c_key] = time.time()
                 if cid:
                     _MONITOR_NOTIFIED_DEAD.pop(cid, None)
                 if qid:
@@ -3482,6 +3601,7 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
                 transient_skips += 1
                 if any(w in low_detail for w in throttle_keywords):
                     _mark_tme_throttled(_extract_floodwait_cooldown(detail))
+                    posted_throttled = True
                     logger.warning(
                         "[10M LINK MONITOR] Rate limit detected while checking Channel #%s (%s) — pausing remaining scan.",
                         item.get("channel_no") or cid or qid, detail,
@@ -3490,35 +3610,41 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
                 await asyncio.sleep(15.0)
                 continue
 
-            # Double-verify after short pause (1 attempt to avoid hammering t.me)
-            await asyncio.sleep(2.0)
-            is_alive2, detail2 = await check_channel_link_alive(link, bot=bot, chat_id=chat_id, max_attempts=1)
-            if is_alive2:
-                alive_count += 1
-                if cid:
-                    _MONITOR_NOTIFIED_DEAD.pop(cid, None)
-                if qid:
-                    _MONITOR_NOTIFIED_QUEUE_DEAD.pop(qid, None)
-                continue
+            # Authoritative MTProto answers don't need redundant double-verify; only web fallback does
+            final_reason = detail or "Expired or banned"
+            if not using_mtproto:
+                await asyncio.sleep(2.0)
+                is_alive2, detail2 = await check_channel_link_alive(link, bot=bot, chat_id=chat_id, max_attempts=1)
+                if is_alive2:
+                    alive_count += 1
+                    _MONITOR_LAST_CHECKED[c_key] = time.time()
+                    if cid:
+                        _MONITOR_NOTIFIED_DEAD.pop(cid, None)
+                    if qid:
+                        _MONITOR_NOTIFIED_QUEUE_DEAD.pop(qid, None)
+                    continue
 
-            low_detail2 = (detail2 or "").lower()
-            if any(w in low_detail2 for w in transient_keywords):
-                transient_skips += 1
-                if any(w in low_detail2 for w in throttle_keywords):
-                    _mark_tme_throttled(_extract_floodwait_cooldown(detail2))
-                    logger.warning(
-                        "[10M LINK MONITOR] Rate limit detected on re-verify of Channel #%s (%s) — pausing remaining scan.",
-                        item.get("channel_no") or cid or qid, detail2,
-                    )
-                    break
-                await asyncio.sleep(15.0)
-                continue
+                low_detail2 = (detail2 or "").lower()
+                if any(w in low_detail2 for w in transient_keywords):
+                    transient_skips += 1
+                    if any(w in low_detail2 for w in throttle_keywords):
+                        _mark_tme_throttled(_extract_floodwait_cooldown(detail2))
+                        posted_throttled = True
+                        logger.warning(
+                            "[10M LINK MONITOR] Rate limit detected on re-verify of Channel #%s (%s) — pausing remaining scan.",
+                            item.get("channel_no") or cid or qid, detail2,
+                        )
+                        break
+                    await asyncio.sleep(15.0)
+                    continue
+                final_reason = detail2 or detail or "Expired or banned"
 
-            dead_confirmed.append((item, detail2 or detail))
+            _MONITOR_LAST_CHECKED[c_key] = time.time()
+            dead_confirmed.append((item, final_reason))
 
-        # Circuit breaker: only skip alerts if ALL checks failed AND t.me health canary itself is unreachable
-        checked_count = len(ordered_targets) - transient_skips
-        if checked_count >= 4 and alive_count == 0 and len(dead_confirmed) == checked_count:
+        # Circuit breaker (web-preview mode): skip alerts if ALL checks failed AND t.me health canary is unreachable
+        checked_count = posted_checked_count - transient_skips
+        if not using_mtproto and checked_count >= 4 and alive_count == 0 and len(dead_confirmed) == checked_count:
             if not await _is_tme_healthy():
                 logger.warning(
                     "[10M LINK MONITOR] %d/%d posted channels failed AND t.me canary failed — skipping alert (outage).",
@@ -3526,11 +3652,15 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
                 )
                 return {
                     "queue_checked": queue_res["checked"],
+                    "queue_total": queue_res.get("total", queue_res["checked"]),
                     "queue_deleted": len(queue_res["deleted"]),
-                    "posted_checked": len(ordered_targets),
+                    "posted_checked": posted_checked_count,
+                    "posted_total": len(ordered_targets),
                     "posted_alerted": 0,
                     "deleted_items": queue_res["deleted"],
                     "alerted_items": [],
+                    "throttled": True,
+                    "cooldown_remaining": int(_tme_throttle_remaining()),
                 }
 
         now = time.time()
@@ -3590,9 +3720,10 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
                     _MONITOR_NOTIFIED_QUEUE_DEAD[qid] = (link, now)
 
         logger.info(
-            "[10M LINK MONITOR] Pass summary: queue_checked=%d (auto_deleted=%d) | posted_checked=%d | alive=%d | dead=%d | alerted=%d",
-            queue_res["checked"], len(queue_res["deleted"]),
-            len(ordered_targets), alive_count, len(dead_confirmed), len(to_notify),
+            "[10M LINK MONITOR] Pass summary: queue_checked=%d/%d (auto_deleted=%d) | posted_checked=%d/%d | alive=%d | dead=%d | alerted=%d | throttled=%s",
+            queue_res["checked"], queue_res.get("total", queue_res["checked"]), len(queue_res["deleted"]),
+            posted_checked_count, len(ordered_targets), alive_count, len(dead_confirmed), len(to_notify),
+            posted_throttled,
         )
 
         if to_notify:
@@ -3600,24 +3731,28 @@ async def run_periodic_channel_link_check(bot, *, force_remind: bool = False) ->
 
         return {
             "queue_checked": queue_res["checked"],
+            "queue_total": queue_res.get("total", queue_res["checked"]),
             "queue_deleted": len(queue_res["deleted"]),
-            "posted_checked": len(ordered_targets),
+            "posted_checked": posted_checked_count,
+            "posted_total": len(ordered_targets),
             "posted_alerted": len(to_notify),
             "deleted_items": queue_res["deleted"],
             "alerted_items": to_notify,
+            "throttled": posted_throttled,
+            "cooldown_remaining": int(_tme_throttle_remaining()),
         }
 
 
 async def channel_link_monitor_worker(bot) -> None:
     """
-    Background job running every 10 minutes (600s):
+    Background job running every 10 minutes (600s) in gentle rotating batches:
       - Pending links in `link_queue`: auto-deletes expired/banned links immediately.
       - Posted channels: sends mention alert to admin with full post details & 1-click Delete button.
     """
-    startup_delay = int(os.getenv("CHANNEL_MONITOR_STARTUP_DELAY_SECONDS", "20"))
+    startup_delay = int(os.getenv("CHANNEL_MONITOR_STARTUP_DELAY_SECONDS", "90"))
     check_interval = int(os.getenv("CHANNEL_MONITOR_INTERVAL_SECONDS", "600"))
     logger.info(
-        "10-minute link monitor started (initial_delay=%ds, interval=%ds — auto-deletes expired queue links; alerts admin with post details for posted channels).",
+        "10-minute link monitor started (initial_delay=%ds, interval=%ds — gentle round-robin batches to avoid FloodWait).",
         startup_delay, check_interval,
     )
     first_run = True
@@ -3626,13 +3761,22 @@ async def channel_link_monitor_worker(bot) -> None:
             await asyncio.sleep(startup_delay if first_run else check_interval)
             first_run = False
             res = await run_periodic_channel_link_check(bot)
-            if res["queue_deleted"] or res["posted_alerted"]:
+            if res.get("throttled"):
+                logger.warning(
+                    "[10M LINK MONITOR] Pass paused due to rate-limit cooldown (%ds remaining).",
+                    res.get("cooldown_remaining", 0),
+                )
+            elif res["queue_deleted"] or res["posted_alerted"]:
                 logger.warning(
                     "[10M LINK MONITOR] Auto-deleted %d expired queued link(s); alerted admins about %d expired posted channel(s).",
                     res["queue_deleted"], res["posted_alerted"],
                 )
             else:
-                logger.info("[10M LINK MONITOR] Periodic check complete — all queued & posted links healthy.")
+                logger.info(
+                    "[10M LINK MONITOR] Periodic batch complete (queue %d/%d, posted %d/%d) — checked links healthy.",
+                    res["queue_checked"], res.get("queue_total", res["queue_checked"]),
+                    res["posted_checked"], res.get("posted_total", res["posted_checked"]),
+                )
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -4963,12 +5107,21 @@ async def cmd_checkexpired(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> No
         parse_mode=ParseMode.HTML,
     )
     res = await run_periodic_channel_link_check(ctx.bot, force_remind=True)
+    header = (
+        f"⏳ <b>Scan Paused (Telegram Rate-Limit Cooldown: {res.get('cooldown_remaining', 0)}s remaining)</b>"
+        if res.get("throttled")
+        else "✅ <b>Expired Link Scan Complete!</b>"
+    )
+    q_tot = res.get("queue_total", res["queue_checked"])
+    p_tot = res.get("posted_total", res["posted_checked"])
     await status_msg.edit_text(
-        f"✅ <b>Expired Link Scan Complete!</b>\n\n"
-        f"📥 <b>Pending Queue Scanned:</b> <b>{res['queue_checked']}</b>\n"
-        f"🗑️ <b>Expired Queue Links Auto-Deleted:</b> <b>{res['queue_deleted']}</b>\n"
-        f"📢 <b>Posted Channels Scanned:</b> <b>{res['posted_checked']}</b>\n"
-        f"🚨 <b>Expired Posted Channels Alerted:</b> <b>{res['posted_alerted']}</b>",
+        f"{header}\n\n"
+        f"📥 <b>Pending Queue Scanned:</b> <b>{res['queue_checked']}</b>"
+        + (f" / {q_tot}" if q_tot else "")
+        + f"\n🗑️ <b>Expired Queue Links Auto-Deleted:</b> <b>{res['queue_deleted']}</b>\n"
+        f"📢 <b>Posted Channels Scanned:</b> <b>{res['posted_checked']}</b>"
+        + (f" / {p_tot}" if p_tot else "")
+        + f"\n🚨 <b>Expired Posted Channels Alerted:</b> <b>{res['posted_alerted']}</b>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -5035,14 +5188,23 @@ async def cb_queue_action(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
     elif action == "check_expired":
         await query.answer("🔍 Scanning pending queue & posted channels...")
         res = await run_periodic_channel_link_check(ctx.bot, force_remind=True)
+        header = (
+            f"⏳ <b>Scan Paused (Telegram Rate-Limit Cooldown: {res.get('cooldown_remaining', 0)}s remaining)</b>"
+            if res.get("throttled")
+            else "✅ <b>Expired Link Scan Complete!</b>"
+        )
+        q_tot = res.get("queue_total", res["queue_checked"])
+        p_tot = res.get("posted_total", res["posted_checked"])
         await ctx.bot.send_message(
             chat_id=query.message.chat_id,
             text=(
-                f"✅ <b>Expired Link Scan Complete!</b>\n\n"
-                f"📥 <b>Pending Queue Scanned:</b> <b>{res['queue_checked']}</b>\n"
-                f"🗑️ <b>Expired Queue Links Auto-Deleted:</b> <b>{res['queue_deleted']}</b>\n"
-                f"📢 <b>Posted Channels Scanned:</b> <b>{res['posted_checked']}</b>\n"
-                f"🚨 <b>Expired Posted Channels Alerted:</b> <b>{res['posted_alerted']}</b>"
+                f"{header}\n\n"
+                f"📥 <b>Pending Queue Scanned:</b> <b>{res['queue_checked']}</b>"
+                + (f" / {q_tot}" if q_tot else "")
+                + f"\n🗑️ <b>Expired Queue Links Auto-Deleted:</b> <b>{res['queue_deleted']}</b>\n"
+                f"📢 <b>Posted Channels Scanned:</b> <b>{res['posted_checked']}</b>"
+                + (f" / {p_tot}" if p_tot else "")
+                + f"\n🚨 <b>Expired Posted Channels Alerted:</b> <b>{res['posted_alerted']}</b>"
             ),
             parse_mode=ParseMode.HTML,
         )
