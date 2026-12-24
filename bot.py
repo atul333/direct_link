@@ -57,7 +57,7 @@ from telegram.error import BadRequest, Forbidden, TimedOut, NetworkError, RetryA
 from telegram.constants import ParseMode, ChatMemberStatus
 from telegram.request import HTTPXRequest
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
+    Application, ApplicationHandlerStop, CommandHandler, CallbackQueryHandler,
     MessageHandler, filters, ContextTypes, ConversationHandler,
     ChatJoinRequestHandler, ChatMemberHandler, TypeHandler,
 )
@@ -179,8 +179,8 @@ async def db_get_queue_link(queue_id: int):
 # --- Mandatory-channel membership TTL cache ----------------------------------
 # {user_id: (timestamp, [unjoined_list])}
 _mandatory_cache: dict[int, tuple] = {}
-_MANDATORY_CACHE_TTL: float = 900.0          # 15 min — verified users (all joined)
-_MANDATORY_CACHE_TTL_PARTIAL: float = 20.0   # 20 sec — unverified users (avoids API storm on rapid taps)
+_MANDATORY_CACHE_TTL: float = 0.0          # Always verify live so leaving ANY mandatory channel blocks access immediately
+_MANDATORY_CACHE_TTL_PARTIAL: float = 0.0  # Always verify live on re-check/interaction
 _mandatory_inflight: dict[int, asyncio.Lock] = {}
 
 # Shared persistent AsyncClient for non-Telegram HTTP calls (e.g. OCR fallback)
@@ -917,7 +917,9 @@ async def get_channel_info(bot: Bot, chat_id: int) -> dict:
                 logger.debug("Could not create invite link for %s: %s", chat_id, e)
     except Exception as exc:
         logger.warning("Could not get chat details for %s: %s (ensure bot is added as admin)", chat_id, exc)
-        _UNREACHABLE_MANDATORY_UNTIL[chat_id] = now + 600.0
+        err_low = str(exc).lower()
+        if any(k in err_low for k in ("chat not found", "not a member", "bot was kicked", "not enough rights", "forbidden")):
+            _UNREACHABLE_MANDATORY_UNTIL[chat_id] = now + 60.0
 
     info = {
         "chat_id": chat_id,
@@ -930,46 +932,60 @@ async def get_channel_info(bot: Bot, chat_id: int) -> dict:
 
 
 async def is_user_in_channel(bot: Bot, user_id: int, chat_id: int) -> bool:
-    """Check if user is a member/admin in the specified channel."""
+    """Check in real time if user is currently an active member/admin in the specified channel."""
     now = time.time()
     if _UNREACHABLE_MANDATORY_UNTIL.get(chat_id, 0.0) > now:
         return True
 
     try:
         member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
-        return member.status in (
+        if member.status in (
             ChatMemberStatus.MEMBER,
             ChatMemberStatus.ADMINISTRATOR,
             ChatMemberStatus.OWNER,
-            ChatMemberStatus.RESTRICTED,
-        )
+        ):
+            return True
+        if member.status == ChatMemberStatus.RESTRICTED:
+            # Restricted users who left the chat still have status=RESTRICTED with is_member=False
+            return bool(getattr(member, "is_member", False))
+        return False
     except Exception as exc:
         err_msg = str(exc).lower()
-        if "user not found" in err_msg or "member not found" in err_msg:
+        if "user not found" in err_msg or "member not found" in err_msg or "participant" in err_msg:
             return False
-        if "chat not found" in err_msg or "not a member" in err_msg or "bot was kicked" in err_msg or "not enough rights" in err_msg:
-            # Bot is not an admin in this channel yet — suppress for 10 min so we don't spam API
+        if any(
+            k in err_msg
+            for k in (
+                "chat not found",
+                "not a member",
+                "bot was kicked",
+                "not enough rights",
+                "member list is inaccessible",
+                "forbidden",
+            )
+        ):
+            # Bot is not an admin in this mandatory channel yet — suppress briefly (60s) to avoid API spam
             logger.warning("Bot is not an admin in mandatory channel %s: %s", chat_id, exc)
-            _UNREACHABLE_MANDATORY_UNTIL[chat_id] = now + 600.0
+            _UNREACHABLE_MANDATORY_UNTIL[chat_id] = now + 60.0
             return True
         return False
 
 
-async def get_unjoined_mandatory_channels(bot: Bot, user_id: int, bypass_cache: bool = False) -> list[dict]:
-    """Return list of mandatory channels the user has NOT joined yet. Admins bypass.
-    Checks all mandatory channels concurrently (asyncio.gather) and caches both
-    verified users (15 min) and unverified users (20 s) to eliminate getChatMember storms.
+async def get_unjoined_mandatory_channels(bot: Bot, user_id: int, bypass_cache: bool = True) -> list[dict]:
+    """Return list of mandatory channels the user has NOT joined (or has left). Admins bypass.
+    Checks all mandatory channels live and concurrently via `asyncio.gather` so leaving ANY
+    mandatory channel immediately blocks bot access until the user rejoins.
     """
     if is_admin(user_id) or not MANDATORY_CHANNELS:
         return []
 
     now = time.time()
-    if not bypass_cache:
+    if not bypass_cache and _MANDATORY_CACHE_TTL > 0:
         cached = _mandatory_cache.get(user_id)
         if cached:
             ts, unjoined_cached = cached
             ttl = _MANDATORY_CACHE_TTL if not unjoined_cached else _MANDATORY_CACHE_TTL_PARTIAL
-            if (now - ts) < ttl:
+            if ttl > 0 and (now - ts) < ttl:
                 return unjoined_cached
 
     lock = _mandatory_inflight.get(user_id)
@@ -979,12 +995,12 @@ async def get_unjoined_mandatory_channels(bot: Bot, user_id: int, bypass_cache: 
 
     async with lock:
         now = time.time()
-        if not bypass_cache:
+        if not bypass_cache and _MANDATORY_CACHE_TTL > 0:
             cached = _mandatory_cache.get(user_id)
             if cached:
                 ts, unjoined_cached = cached
                 ttl = _MANDATORY_CACHE_TTL if not unjoined_cached else _MANDATORY_CACHE_TTL_PARTIAL
-                if (now - ts) < ttl:
+                if ttl > 0 and (now - ts) < ttl:
                     return unjoined_cached
 
         results = await asyncio.gather(
@@ -1008,6 +1024,97 @@ async def get_unjoined_mandatory_channels(bot: Bot, user_id: int, bypass_cache: 
 
         _mandatory_cache[user_id] = (time.time(), unjoined)
         return unjoined
+
+
+async def handle_mandatory_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Real-time chat_member listener: immediately invalidate cache when a user leaves/joins a mandatory channel."""
+    cm = update.chat_member
+    if not cm or not cm.chat or cm.chat.id not in MANDATORY_CHANNELS:
+        return
+    affected = getattr(cm.new_chat_member, "user", None) or getattr(cm.old_chat_member, "user", None)
+    if not affected:
+        return
+    uid = int(affected.id)
+    _mandatory_cache.pop(uid, None)
+    new_st = getattr(cm.new_chat_member, "status", None)
+    if new_st in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED, "left", "kicked") or (
+        new_st == ChatMemberStatus.RESTRICTED and not getattr(cm.new_chat_member, "is_member", False)
+    ):
+        logger.info("[MANDATORY] User %d left mandatory channel %d (%s).", uid, cm.chat.id, cm.chat.title or "")
+
+
+def _infer_mandatory_resume_action(update: Update) -> str:
+    """Determine the resume_action token to continue seamlessly after the user joins mandatory channels."""
+    if update.callback_query and update.callback_query.data:
+        cb_data = update.callback_query.data.strip()
+        if cb_data.startswith(("view:", "getlink:", "buy:")):
+            parts = cb_data.split(":", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                return f"c_{parts[1]}"
+        if cb_data == "guide_help":
+            return "help"
+        return "menu"
+
+    msg = update.effective_message
+    txt = (getattr(msg, "text", None) or "").strip()
+    if txt.startswith("/start"):
+        parts = txt.split(maxsplit=1)
+        if len(parts) == 2 and parts[1].strip():
+            return parts[1].strip()[:48]
+        return "start"
+    if txt.startswith(("/help", "/instructions")):
+        return "help"
+    return "menu"
+
+
+async def enforce_mandatory_channels_gate(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Global pre-handler (group=-5): enforces MANDATORY_CHANNELS on EVERY private user interaction
+    (commands, text/media messages, and inline button clicks). If a user hasn't joined OR has left
+    any mandatory channel, prompts them to join first and halts all downstream handlers.
+    """
+    if not MANDATORY_CHANNELS:
+        return
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat or not user or chat.type != "private":
+        return
+    if is_admin(user.id):
+        return
+
+    # Only gate user messages and inline button callbacks (allow check_sub:* through to verify)
+    query = update.callback_query
+    if query is None and update.effective_message is None:
+        return
+    if query is not None and (query.data or "").startswith("check_sub:"):
+        return
+
+    if await is_user_banned(user.id):
+        deny_txt = "🚫 Access denied. You are restricted from using this bot."
+        if query is not None:
+            try:
+                await query.answer(deny_txt, show_alert=True)
+            except Exception:
+                pass
+        else:
+            await reply_or_send_text(update, ctx, deny_txt, protect_content=True)
+        raise ApplicationHandlerStop
+
+    unjoined = await get_unjoined_mandatory_channels(ctx.bot, user.id, bypass_cache=True)
+    if unjoined:
+        resume_action = _infer_mandatory_resume_action(update)
+        if query is not None:
+            try:
+                await query.answer(
+                    "⚠️ Please join all mandatory channels first to use this bot!",
+                    show_alert=True,
+                )
+            except Exception:
+                pass
+            await send_mandatory_channels_prompt(query, ctx, unjoined, resume_action)
+        else:
+            await send_mandatory_channels_prompt(update, ctx, unjoined, resume_action)
+        raise ApplicationHandlerStop
 
 
 def format_user_display(username: Optional[str], fallback: str = "—") -> str:
@@ -1105,50 +1212,66 @@ async def send_mandatory_channels_prompt(
     unjoined_channels: list[dict],
     resume_action: str = "menu"
 ) -> None:
-    """Prompt user to join mandatory channels before proceeding."""
+    """Prompt user to join (or rejoin) all mandatory channels before using the bot."""
     keyboard_buttons = []
     text_lines = []
 
     for i, ch in enumerate(unjoined_channels, 1):
-        title = ch.get("title") or f"Official Channel #{i}"
+        raw_title = (ch.get("title") or f"Official Channel #{i}").strip()
+        safe_title = html.escape(raw_title)
         link = ch.get("invite_link")
-        text_lines.append(f"{i}️⃣ <b>{title}</b>")
+        text_lines.append(f"{i}️⃣ <b>{safe_title}</b>")
         if link:
-            keyboard_buttons.append([InlineKeyboardButton(f"📢 Join {title}", url=link)])
+            keyboard_buttons.append([InlineKeyboardButton(f"📢 Join {raw_title[:36]}", url=link)])
 
     keyboard_buttons.append([
-        InlineKeyboardButton("✅ Verify & Continue", callback_data=f"check_sub:{resume_action}")
+        InlineKeyboardButton("✅ I've Joined — Verify & Continue", callback_data=f"check_sub:{resume_action}")
     ])
 
     text = (
-        "<blockquote><b>🛡️ COMMUNITY ACCESS VERIFICATION 🛡️</b></blockquote>\n"
-        "<blockquote>👋 Welcome! Before accessing our exclusive VIP channels, please join our official sponsor & update channels:\n\n"
+        "<blockquote><b>🛡️ MANDATORY CHANNELS REQUIRED 🛡️</b></blockquote>\n"
+        "<blockquote>👋 To use this bot and access private channels, you must join and stay subscribed to all required channels below:\n\n"
         + "\n".join(text_lines) + "\n"
         "──────────────────────────\n"
-        "📌 <b>QUICK INSTRUCTIONS:</b>\n"
-        "1️⃣ Tap each channel button above to join\n"
-        "2️⃣ Return here and tap <b>'✅ Verify & Continue 🚀'</b> to unlock instant access!</blockquote>"
+        "⚠️ <i>If you left any of these channels, please rejoin them first to restore access.</i>\n\n"
+        "📌 <b>HOW TO UNLOCK:</b>\n"
+        "1️⃣ Tap each <b>📢 Join</b> button above and join the channel\n"
+        "2️⃣ Return here and tap <b>'✅ I've Joined — Verify &amp; Continue'</b></blockquote>"
     )
 
     markup = InlineKeyboardMarkup(keyboard_buttons)
 
     # 1. Direct CallbackQuery
-    if hasattr(target, "edit_message_text") and getattr(getattr(target, "message", None), "has_protected_content", False):
-        try:
-            await target.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-            return
-        except Exception:
-            pass
+    if hasattr(target, "edit_message_text"):
+        msg_obj = getattr(target, "message", None)
+        if getattr(msg_obj, "has_protected_content", False):
+            try:
+                await target.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+                return
+            except Exception:
+                pass
+        elif msg_obj is not None:
+            try:
+                await msg_obj.delete()
+            except Exception:
+                pass
 
     # 2. Update object with callback_query
-    if hasattr(target, "callback_query") and target.callback_query and getattr(getattr(target.callback_query, "message", None), "has_protected_content", False):
-        try:
-            await target.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-            return
-        except Exception:
-            pass
+    if hasattr(target, "callback_query") and target.callback_query:
+        cb_msg = getattr(target.callback_query, "message", None)
+        if getattr(cb_msg, "has_protected_content", False):
+            try:
+                await target.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+                return
+            except Exception:
+                pass
+        elif cb_msg is not None:
+            try:
+                await cb_msg.delete()
+            except Exception:
+                pass
 
-    # 3. Private DM Message object (prefer sending to user ID with protect_content=True)
+    # 3. Private DM Message object (send directly to user ID with protect_content=True)
     user_id = None
     if hasattr(target, "from_user") and target.from_user:
         user_id = target.from_user.id
@@ -1174,9 +1297,8 @@ async def send_mandatory_channels_prompt(
 
 
 async def cb_check_subscription(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """Callback when user taps 'Verify & Continue'."""
+    """Callback when user taps 'I've Joined — Verify & Continue'."""
     query = update.callback_query
-    await query.answer()
     user_id = query.from_user.id
     data = query.data
     resume_action = data.split(":", 1)[1] if ":" in data else "menu"
@@ -1187,11 +1309,14 @@ async def cb_check_subscription(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
 
     unjoined = await get_unjoined_mandatory_channels(ctx.bot, user_id, bypass_cache=True)
     if unjoined:
-        await query.answer("❌ You haven't joined all mandatory channels yet! Please join all of them first.", show_alert=True)
+        await query.answer(
+            f"❌ Still missing {len(unjoined)} mandatory channel(s)! Please join ALL channels above first.",
+            show_alert=True,
+        )
         await send_mandatory_channels_prompt(query, ctx, unjoined, resume_action)
         return
 
-    await query.answer("🎉 Verified! Access unlocked.", show_alert=True)
+    await query.answer("🎉 Verified! All mandatory channels joined — access unlocked.", show_alert=True)
     try:
         await query.message.delete()
     except Exception:
@@ -1215,6 +1340,8 @@ async def cb_check_subscription(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
             return await handle_start_buy_channel(update, ctx, channel_id)
         except Exception as exc:
             logger.error("Error resuming channel %s: %s", resume_action, exc)
+    elif resume_action == "help":
+        return await cmd_help(update, ctx)
     elif resume_action == "mypurchases":
         return await cmd_mypurchases(update, ctx)
     elif resume_action == "start":
@@ -4375,8 +4502,14 @@ async def handle_my_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE) 
     if chat.type in ("channel", "supergroup"):
         new_status = my_member.new_chat_member.status
         if new_status in (ChatMemberStatus.ADMINISTRATOR, "administrator"):
+            if chat.id in MANDATORY_CHANNELS:
+                _UNREACHABLE_MANDATORY_UNTIL.pop(chat.id, None)
+                CHANNEL_INFO_CACHE.pop(chat.id, None)
+                _mandatory_cache.clear()
+                logger.info("Bot is now admin in mandatory channel: %s (ID: %d) — live force-join active.", chat.title, chat.id)
+                return
             default_main = db.get_setting(DB_PATH, "main_channel_id") or MAIN_CHANNEL_ID
-            if (default_main and str(chat.id) == str(default_main).strip()) or chat.id in MANDATORY_CHANNELS:
+            if default_main and str(chat.id) == str(default_main).strip():
                 return
             logger.info("Bot added as admin to channel: %s (ID: %d)", chat.title, chat.id)
             channels = db.get_all_channels(DB_PATH)
@@ -4431,6 +4564,16 @@ async def _deliver_private_channel_link(
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔓 Open Private Bot Chat", url=deep)]]),
             protect_content=True,
         )
+        return
+
+    # Defense-in-depth: ALWAYS verify mandatory channel membership live before delivering any link
+    unjoined = await get_unjoined_mandatory_channels(ctx.bot, uid, bypass_cache=True)
+    if unjoined:
+        resume_tok = (
+            f"c_{channel_id}" if channel_id is not None
+            else (f"q_{queue_id}" if queue_id is not None else "menu")
+        )
+        await send_mandatory_channels_prompt(edit_query or update, ctx, unjoined, resume_tok)
         return
 
     resolved_no = channel_number
@@ -4705,6 +4848,11 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Detailed user and admin instruction guide."""
     uid = update.effective_user.id
     admin_status = is_admin(uid)
+    if not admin_status:
+        unjoined = await get_unjoined_mandatory_channels(ctx.bot, uid, bypass_cache=True)
+        if unjoined:
+            await send_mandatory_channels_prompt(update, ctx, unjoined, "help")
+            return
 
     guide = (
         "<blockquote><b>📖 BOT INSTRUCTIONS &amp; USER GUIDE 📖</b></blockquote>\n"
@@ -5326,9 +5474,14 @@ async def cb_back_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def cb_menu_sort(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle sorting the /menu channel list (Order #1 -> Latest vs Latest First)."""
     query = update.callback_query
-    if await is_user_banned(query.from_user.id):
+    user_id = query.from_user.id
+    if await is_user_banned(user_id):
         await query.answer("🚫 Access denied.", show_alert=True)
         return
+    unjoined = await get_unjoined_mandatory_channels(ctx.bot, user_id, bypass_cache=True)
+    if unjoined:
+        await query.answer("⚠️ Please join all mandatory channels first!", show_alert=True)
+        return await send_mandatory_channels_prompt(query, ctx, unjoined, "menu")
     sort_mode = query.data.split(":", 1)[1] if ":" in query.data else "num_asc"
     if ctx.user_data is not None:
         ctx.user_data["menu_sort"] = sort_mode
@@ -5368,9 +5521,14 @@ async def cb_menu_sort(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 async def cb_menu_page(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle Prev/Next pagination on the /menu channel directory."""
     query = update.callback_query
-    if await is_user_banned(query.from_user.id):
+    user_id = query.from_user.id
+    if await is_user_banned(user_id):
         await query.answer("🚫 Access denied.", show_alert=True)
         return
+    unjoined = await get_unjoined_mandatory_channels(ctx.bot, user_id, bypass_cache=True)
+    if unjoined:
+        await query.answer("⚠️ Please join all mandatory channels first!", show_alert=True)
+        return await send_mandatory_channels_prompt(query, ctx, unjoined, "menu")
     try:
         page = max(0, int(query.data.split(":", 1)[1]))
     except (IndexError, ValueError):
@@ -7121,7 +7279,7 @@ async def handle_chat_join_request(update: Update, ctx: ContextTypes.DEFAULT_TYP
     is_registered = user_row is not None
     banned = await is_user_banned(user.id)
     has_unlock = await db_has_access(user.id, channel["id"])
-    unjoined_mand = await get_unjoined_mandatory_channels(ctx.bot, user.id)
+    unjoined_mand = await get_unjoined_mandatory_channels(ctx.bot, user.id, bypass_cache=True)
 
     if is_registered and not banned and has_unlock and not unjoined_mand:
         try:
@@ -7139,19 +7297,27 @@ async def handle_chat_join_request(update: Update, ctx: ContextTypes.DEFAULT_TYP
         try:
             await join_req.decline()
             logger.warning(
-                "Declined unauthorized join request for user %d in chat %s (%d) [reg=%s banned=%s unlock=%s]",
-                user.id, chat.title, chat.id, is_registered, banned, has_unlock,
+                "Declined unauthorized join request for user %d in chat %s (%d) [reg=%s banned=%s unlock=%s missing_mand=%d]",
+                user.id, chat.title, chat.id, is_registered, banned, has_unlock, len(unjoined_mand),
             )
-            await ctx.bot.send_message(
-                chat_id=user.id,
-                text=(
-                    f"🚫 <b>Access Denied to {html.escape(chat.title or 'this channel')}</b>\n\n"
-                    f"Only verified <b>@{BOT_USERNAME}</b> users can access this private link.\n"
-                    f"👉 Open @{BOT_USERNAME} to get your free private access link directly."
-                ),
-                parse_mode=ParseMode.HTML,
-                protect_content=True,
-            )
+            if unjoined_mand and not banned:
+                await send_mandatory_channels_prompt(
+                    join_req,
+                    ctx,
+                    unjoined_mand,
+                    f"c_{channel['id']}",
+                )
+            else:
+                await ctx.bot.send_message(
+                    chat_id=user.id,
+                    text=(
+                        f"🚫 <b>Access Denied to {html.escape(chat.title or 'this channel')}</b>\n\n"
+                        f"Only verified <b>@{BOT_USERNAME}</b> users can access this private link.\n"
+                        f"👉 Open @{BOT_USERNAME} to get your free private access link directly."
+                    ),
+                    parse_mode=ParseMode.HTML,
+                    protect_content=True,
+                )
         except Exception as exc:
             logger.warning("Failed to notify declined user %d: %s", user.id, exc)
 
@@ -7295,6 +7461,29 @@ async def post_init(app: Application) -> None:
         logger.info(
             "Bot Ready — Delivery Mode: 100% Free Private Protected (Bot Users Only) | Telethon MTProto: OFF (web-fallback)"
         )
+
+    # 1b. Verify bot admin access & invite links for all configured MANDATORY_CHANNELS
+    if MANDATORY_CHANNELS:
+        for m_cid in MANDATORY_CHANNELS:
+            try:
+                m_info = await get_channel_info(app.bot, m_cid)
+                bot_mem = await app.bot.get_chat_member(chat_id=m_cid, user_id=BOT_ID or app.bot.id)
+                is_adm = bot_mem.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+                if is_adm:
+                    logger.info(
+                        "[MANDATORY] Active & enforced: %s (%d) | invite=%s",
+                        m_info.get("title"), m_cid, "OK" if m_info.get("invite_link") else "MISSING",
+                    )
+                else:
+                    logger.warning(
+                        "[MANDATORY] Bot is NOT admin in %s (%d) — status=%s! Promote bot to Admin so leave/join checks work.",
+                        m_info.get("title"), m_cid, bot_mem.status,
+                    )
+            except Exception as m_exc:
+                logger.warning(
+                    "[MANDATORY] Cannot access mandatory channel %d: %s (add bot as Administrator!)",
+                    m_cid, m_exc,
+                )
 
     # 2. Reconcile canonical `#` tags, recover deleted post media & prune duplicate active channels before /menu
     live_channels = None
@@ -7610,7 +7799,11 @@ def main() -> None:
     # Zero-load action tracker: records username in DB for ANY user interaction (group=-10 runs first)
     app.add_handler(TypeHandler(Update, track_user_action_fast), group=-10)
 
-    # Join request firewall handler (anti-leak protection)
+    # Global real-time mandatory-channel gate (group=-5): blocks ALL private user actions if ANY mandatory channel is unjoined/left
+    app.add_handler(TypeHandler(Update, enforce_mandatory_channels_gate), group=-5)
+
+    # Real-time membership listener for mandatory channels + join request firewall
+    app.add_handler(ChatMemberHandler(handle_mandatory_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(ChatJoinRequestHandler(handle_chat_join_request))
     app.add_handler(ChatMemberHandler(handle_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
 
